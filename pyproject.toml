@@ -1,0 +1,19 @@
+[project]
+name = "sessions-lens"
+version = "0.1.0"
+description = "Therapy Session Explorer: Session API and workers"
+requires-python = ">=3.13,<3.14"
+dependencies = []
+
+[dependency-groups]
+api = [
+    "fastapi>=0.115",
+    "uvicorn>=0.32",
+]
+media = []
+transcription = []
+analysis = []
+
+[tool.uv]
+package = false
+default-groups = ["api", "media", "transcription", "analysis"]
