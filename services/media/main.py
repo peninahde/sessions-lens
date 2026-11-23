@@ -4,7 +4,7 @@ import signal
 import tempfile
 from pathlib import Path
 
-from common import rabbit, storage
+from common import rabbit, storage, tracing
 
 STAGE = "media"
 
@@ -57,6 +57,7 @@ async def process_media(job: dict, workdir: Path) -> dict:
 
 
 async def main() -> None:
+    tracing.setup("media")
     connection = await rabbit.connect()
     channel = await connection.channel()
     # Take one message at a time; the next one is delivered after this one is acked.
@@ -76,21 +77,24 @@ async def main() -> None:
         async with message.process(requeue=True):
             job = json.loads(message.body)
             job_id = job["job_id"]
-            print(f"job {job_id}: media stage started", flush=True)
-            await report(job_id, STAGE, "running")
-            try:
-                with tempfile.TemporaryDirectory() as workdir:
-                    files = await process_media(job, Path(workdir))
-            except Exception as error:
-                print(f"job {job_id}: media stage failed: {error}", flush=True)
-                status, reason = rabbit.failure(message, error)
-                await report(job_id, STAGE, status, reason=reason)
-                raise
-            await report(job_id, STAGE, "finished", files=files)
-            # Hand over to transcription: only the job ID and the audio location travel.
-            await rabbit.publish(channel, rabbit.TRANSCRIBE_QUEUE, {"job_id": job_id, "audio_key": files["audio"]})
-            await report(job_id, "transcription", "waiting")
-            print(f"job {job_id}: media stage finished", flush=True)
+            with tracing.stage_span(
+                "media.process", message.headers, job_id, queue=rabbit.MEDIA_QUEUE, attempt=rabbit.attempt(message),
+            ) as span:
+                print(f"job {job_id}: media stage started", flush=True)
+                await report(job_id, STAGE, "running")
+                try:
+                    with tempfile.TemporaryDirectory() as workdir:
+                        files = await process_media(job, Path(workdir))
+                except Exception as error:
+                    print(f"job {job_id}: media stage failed: {error}", flush=True)
+                    status, reason = rabbit.failure(message, error)
+                    await report(job_id, STAGE, status, reason=reason)
+                    raise
+                await report(job_id, STAGE, "finished", files=files)
+                # Hand over to transcription: only the job ID and the audio location travel.
+                await rabbit.publish(channel, rabbit.TRANSCRIBE_QUEUE, {"job_id": job_id, "audio_key": files["audio"]})
+                await report(job_id, "transcription", "waiting")
+                print(f"job {job_id}: media stage finished", flush=True)
 
     queue = await channel.get_queue(rabbit.MEDIA_QUEUE)
     await queue.consume(on_job)
@@ -102,6 +106,7 @@ async def main() -> None:
     asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stop.set)
     await stop.wait()
     await connection.close()
+    tracing.shutdown()
 
 
 if __name__ == "__main__":

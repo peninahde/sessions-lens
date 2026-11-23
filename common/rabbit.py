@@ -6,6 +6,8 @@ import os
 
 import aio_pika
 
+from common import tracing
+
 MEDIA_QUEUE = "media"
 TRANSCRIBE_QUEUE = "transcribe"
 ANALYZE_QUEUE = "analyze"
@@ -73,6 +75,8 @@ async def publish(channel: aio_pika.abc.AbstractChannel, queue: str, payload: di
         json.dumps(payload).encode(),
         content_type="application/json",
         delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
+        # The active span's context travels with the message, so the next stage joins the trace.
+        headers=tracing.headers_for_publish(),
     )
     # The default exchange routes a message to the queue named by routing_key.
     await channel.default_exchange.publish(message, routing_key=queue)

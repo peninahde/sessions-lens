@@ -155,6 +155,18 @@ adds `#t=SECONDS`, so a browser starts playing at that moment of the excerpt. Th
 response to the owner and is never logged. Transcript-only sessions have no stored clip (`409`).
 In a result, each quote of a media session carries `stored_clip_link`, a path to request a fresh link.
 
+## Tracing (OpenTelemetry)
+
+Each service runs the OpenTelemetry SDK (`common/tracing.py`) and sends spans over OTLP/HTTP to New Relic when `NEW_RELIC_LICENSE_KEY` is set. With `TRACE_CONSOLE=1` spans are also printed to the service log, which is how the traces were checked locally. With neither, spans are created and dropped.
+
+- **Context travels in the message headers.** `rabbit.publish` copies the active span's W3C `traceparent` into the RabbitMQ message headers (not the JSON body), and each worker starts its span as a child of it. So a job's stages chained by messages form one trace.
+- **Spans:** `job.submit` (API, starts the job's first trace and stores its `traceparent` in `jobs.trace_parent`), `media.upload` (API, joins that trace), `media.process`, `transcription.process`, `analysis.process` (workers, with queue name, attempt number and cache hit/miss), and `roles.confirm`.
+- **The roles confirmation** is a new API request after a human pause, so it starts a **new trace linked** to the job's first trace through the stored `traceparent`. The analysis stage then continues in that new trace. For a transcript submitted with roles, analysis stays in the submit trace.
+- **Job ID on every span** as `job.id`, so one job is found across traces with a query such as `FROM Span SELECT * WHERE job.id = '<id>'` in New Relic. The analysis message also carries `queued_at`, and its span records it, so the wait is the gap between that time and the span start (also stored in `analysis_queued_at` / `analysis_started_at`, readable with `GET /jobs/{id}`).
+- **Nothing private in spans:** only ids, queue names, attempt numbers, stage, source and cache result. Failures are recorded by exception class, never by message, because messages can quote response bodies. API keys, transcripts and clip links never reach a span.
+- A failed attempt leaves an error span per attempt, so retries and the final dead-letter are visible. A broken exporter or missing key never stops a job.
+- Not covered: spans inside the Deepgram and model HTTP calls, and spans for the `job.events` consumer.
+
 ## Caching
 
 The two paid steps are cached, so the same input with the same settings never costs a second call. Each worker checks the cache itself, because it is the only service that knows the settings.

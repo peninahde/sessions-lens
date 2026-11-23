@@ -7,7 +7,7 @@ from pathlib import Path
 
 import httpx
 
-from common import cache, rabbit, storage
+from common import cache, rabbit, storage, tracing
 from services.analysis.citations import FEELINGS, MAX_QUESTIONS, check_analysis, format_exchanges
 
 STAGE = "analysis"
@@ -119,6 +119,7 @@ async def analyse(job: dict) -> tuple[dict, str]:
 
 
 async def main() -> None:
+    tracing.setup("analysis")
     connection = await rabbit.connect()
     channel = await connection.channel()
     # Take one message at a time; the next one is delivered after this one is acked.
@@ -138,17 +139,23 @@ async def main() -> None:
         async with message.process(requeue=True):
             job = json.loads(message.body)
             job_id = job["job_id"]
-            print(f"job {job_id}: analysis started", flush=True)
-            # The worker's own clock says when the job actually left the queue.
-            await report(job_id, "running", at=datetime.now(UTC).isoformat())
-            try:
-                files, cache_status = await analyse(job)
-            except Exception as error:
-                print(f"job {job_id}: analysis failed: {error}", flush=True)
-                status, reason = rabbit.failure(message, error)
-                await report(job_id, status, reason=reason)
-                raise
-            await report(job_id, "finished", files=files, cache=cache_status)
+            with tracing.stage_span(
+                "analysis.process", message.headers, job_id, queue=rabbit.ANALYZE_QUEUE, attempt=rabbit.attempt(message),
+                # When the API queued it: the gap to this span's start is how long the job waited.
+                queued_at=job.get("queued_at"),
+            ) as span:
+                print(f"job {job_id}: analysis started", flush=True)
+                # The worker's own clock says when the job actually left the queue.
+                await report(job_id, "running", at=datetime.now(UTC).isoformat())
+                try:
+                    files, cache_status = await analyse(job)
+                    span.set_attribute("cache", cache_status)
+                except Exception as error:
+                    print(f"job {job_id}: analysis failed: {error}", flush=True)
+                    status, reason = rabbit.failure(message, error)
+                    await report(job_id, status, reason=reason)
+                    raise
+                await report(job_id, "finished", files=files, cache=cache_status)
 
     queue = await channel.get_queue(rabbit.ANALYZE_QUEUE)
     await queue.consume(on_job)
@@ -160,6 +167,7 @@ async def main() -> None:
     asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stop.set)
     await stop.wait()
     await connection.close()
+    tracing.shutdown()
 
 
 if __name__ == "__main__":

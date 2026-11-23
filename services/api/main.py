@@ -13,7 +13,7 @@ from fastapi.responses import JSONResponse
 from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, Field, HttpUrl, ValidationError, model_validator
 
-from common import rabbit, storage
+from common import rabbit, storage, tracing
 from services.api.auth import hash_key, parse_users
 from services.api.results import build_result, item_ids, search_topics
 from services.api.transcripts import check_roles, number_turns
@@ -47,6 +47,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     analysis_key     TEXT,
     analysis_queued_at  TEXT,        -- when the job was put on the analyze queue
     analysis_started_at TEXT,        -- when the analysis worker took it (worker's clock)
+    trace_parent     TEXT,           -- W3C traceparent of the job's first trace (links later requests)
     cache            TEXT,           -- JSON: per stage, whether a paid call was skipped ("hit") or made ("miss")
     created_at       TEXT NOT NULL,
     updated_at       TEXT NOT NULL
@@ -93,11 +94,12 @@ async def save_transcript(job_id: str, turns: list[dict]) -> str:
 async def queue_analysis(request: Request, job_id: str, transcript_key: str, roles: dict) -> None:
     """Hand the job to the analysis worker. The durable queue keeps it until a worker takes it,
     even if no analysis worker is running right now."""
+    queued_at = now()
     await rabbit.publish(request.app.state.channel, rabbit.ANALYZE_QUEUE, {
-        "job_id": job_id, "transcript_key": transcript_key, "roles": roles,
+        "job_id": job_id, "transcript_key": transcript_key, "roles": roles, "queued_at": queued_at,
     })
     request.app.state.db.execute(
-        "UPDATE jobs SET analysis_queued_at = ? WHERE id = ?", (now(), job_id)
+        "UPDATE jobs SET analysis_queued_at = ? WHERE id = ?", (queued_at, job_id)
     )
 
 
@@ -105,13 +107,16 @@ async def queue_analysis(request: Request, job_id: str, transcript_key: str, rol
 async def lifespan(app: FastAPI):
     # ponytail: one connection, used only from the event loop thread (all routes and
     # dependencies are async). isolation_level=None means each statement commits on its own.
+    tracing.setup("api")
     db = sqlite3.connect(DB_PATH, isolation_level=None)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA foreign_keys = ON")
     db.executescript(SCHEMA)
-    # Databases made before the cache column existed get it added; new ones already have it.
-    if "cache" not in {row["name"] for row in db.execute("PRAGMA table_info(jobs)")}:
-        db.execute("ALTER TABLE jobs ADD COLUMN cache TEXT")
+    # Databases made before a column existed get it added; new ones already have it.
+    existing = {row["name"] for row in db.execute("PRAGMA table_info(jobs)")}
+    for column in ("cache", "trace_parent"):
+        if column not in existing:
+            db.execute(f"ALTER TABLE jobs ADD COLUMN {column} TEXT")
 
     # The test users come from one setting. Starting again with a changed key replaces the hash.
     for name, key in parse_users(os.environ["API_USERS"]).items():
@@ -177,6 +182,7 @@ async def lifespan(app: FastAPI):
     yield
     await connection.close()
     db.close()
+    tracing.shutdown()
 
 
 app = FastAPI(title="sessions-lens Session API", lifespan=lifespan)
@@ -284,7 +290,18 @@ async def submit_sessions(batch: BatchIn, request: Request, user: User) -> JSONR
 
 
 async def create_job(session: SessionIn, request: Request, user: str) -> dict:
+    """Create one job inside its own first trace, and remember that trace on the job row so later
+    requests (the upload, the roles confirmation) can join or link to it."""
     job_id = str(uuid.uuid4())
+    with tracing.root_span("job.submit", job_id, source=session.source):
+        created = await _create_job(session, job_id, request, user)
+        request.app.state.db.execute(
+            "UPDATE jobs SET trace_parent = ? WHERE id = ?", (tracing.traceparent_now(), job_id)
+        )
+    return created
+
+
+async def _create_job(session: SessionIn, job_id: str, request: Request, user: str) -> dict:
     timestamp = now()
     if session.source == "transcript":
         return await submit_transcript(session, job_id, timestamp, request, user)
@@ -369,7 +386,9 @@ async def confirm_roles(roles: dict[str, Role], request: Request, job: Job) -> d
     ).rowcount
     if not claimed:
         raise HTTPException(status_code=409, detail="roles were already confirmed")
-    await queue_analysis(request, job_id, job["transcript_key"], roles)
+    # A new request, long after the transcript: a new trace linked to the job's first one.
+    with tracing.linked_span("roles.confirm", job["trace_parent"], job_id):
+        await queue_analysis(request, job_id, job["transcript_key"], roles)
     return {"job_id": job_id, "stage": "analysis", "status": "waiting"}
 
 
@@ -391,31 +410,33 @@ async def upload_media(file: UploadFile, request: Request, job: Job) -> dict:
     if not claimed:
         raise HTTPException(status_code=409, detail="this job already has its media")
 
-    key = storage.job_key(job_id, "original.mp4")
-    try:
-        # The stored content type lets a browser play the clip from a signed link.
-        await asyncio.to_thread(
-            storage.client().upload_fileobj, file.file, storage.BUCKET, key,
-            ExtraArgs={"ContentType": file.content_type},
-        )
-    except Exception:
-        # Put the job back so the user can retry the upload.
-        db.execute("UPDATE jobs SET status = 'waiting', updated_at = ? WHERE id = ?", (now(), job_id))
-        raise HTTPException(status_code=502, detail="could not store the file, try again")
+    # Seconds after the submit: the same trace, so upload, media and transcription read as one waterfall.
+    with tracing.stage_span("media.upload", {"traceparent": job["trace_parent"]}, job_id):
+        key = storage.job_key(job_id, "original.mp4")
+        try:
+            # The stored content type lets a browser play the clip from a signed link.
+            await asyncio.to_thread(
+                storage.client().upload_fileobj, file.file, storage.BUCKET, key,
+                ExtraArgs={"ContentType": file.content_type},
+            )
+        except Exception:
+            # Put the job back so the user can retry the upload.
+            db.execute("UPDATE jobs SET status = 'waiting', updated_at = ? WHERE id = ?", (now(), job_id))
+            raise HTTPException(status_code=502, detail="could not store the file, try again")
 
-    db.execute(
-        "UPDATE jobs SET stage = 'media', status = 'waiting', original_key = ?, updated_at = ? "
-        "WHERE id = ?",
-        (key, now(), job_id),
-    )
-    await rabbit.publish(request.app.state.channel, rabbit.MEDIA_QUEUE, {
-        "job_id": job_id,
-        "original_key": key,
-        "source": job["source"],
-        "start_seconds": job["start_seconds"],
-        "duration_seconds": job["duration_seconds"],
-    })
-    return {"job_id": job_id, "stage": "media", "status": "waiting"}
+        db.execute(
+            "UPDATE jobs SET stage = 'media', status = 'waiting', original_key = ?, updated_at = ? "
+            "WHERE id = ?",
+            (key, now(), job_id),
+        )
+        await rabbit.publish(request.app.state.channel, rabbit.MEDIA_QUEUE, {
+            "job_id": job_id,
+            "original_key": key,
+            "source": job["source"],
+            "start_seconds": job["start_seconds"],
+            "duration_seconds": job["duration_seconds"],
+        })
+        return {"job_id": job_id, "stage": "media", "status": "waiting"}
 
 
 @router.get("/jobs/{job_id}")
@@ -423,6 +444,7 @@ async def get_job(job: Job) -> dict:
     result = dict(job)
     result["roles"] = json.loads(result["roles"]) if result["roles"] else None
     result["cache"] = json.loads(result["cache"]) if result["cache"] else None
+    del result["trace_parent"]  # internal: used to link later requests to the first trace
     return result
 
 
