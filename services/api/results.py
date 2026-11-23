@@ -17,13 +17,14 @@ def youtube_at(url: str, seconds: float) -> str:
 
 def evidence(
     turn_ids: list[str], turns_by_id: dict, roles: dict, youtube_url: str, start_seconds: float,
-    clip_link_path: str | None = None,
+    clip_link_path: str | None = None, marks: dict[str, dict] | None = None,
 ) -> list[dict]:
     items = []
     for turn_id in turn_ids:
         turn = turns_by_id[turn_id]
         item = {
             "turn_id": turn_id,
+            "mark": (marks or {}).get(turn_id),  # the reviewer's mark on this quote, if any
             "speaker": roles[turn["speaker"]],
             "start": turn["start"],
             "end": turn["end"],
@@ -40,18 +41,26 @@ def evidence(
 
 def build_result(
     analysis: dict, turns: list[dict], roles: dict, youtube_url: str, start_seconds: float,
-    clip_link_path: str | None = None,
+    clip_link_path: str | None = None, marks: dict[str, dict] | None = None,
 ) -> dict:
-    """Group findings by topic, each topic's mentions in time order so a change of feeling shows."""
+    """Group findings by topic, each topic's mentions in time order so a change of feeling shows.
+
+    Every finding and question gets an ID from its position in the checked analysis (f0, f1, ...
+    and q0, q1, ...). That list never changes for a job, so the reviewer's marks can refer to it.
+    A quote is marked by its transcript turn ID (t3).
+    """
+    marks = marks or {}
     turns_by_id = {turn["id"]: turn for turn in turns}
 
     def cite(item: dict) -> list[dict]:
-        return evidence(item["client_turn_ids"], turns_by_id, roles, youtube_url, start_seconds, clip_link_path)
+        return evidence(item["client_turn_ids"], turns_by_id, roles, youtube_url, start_seconds, clip_link_path, marks)
 
     topics: dict[str, dict] = {}
-    for finding in analysis["findings"]:
+    for position, finding in enumerate(analysis["findings"]):
         name = finding["topic"].strip().lower()
         topics.setdefault(name, {"topic": name, "mentions": []})["mentions"].append({
+            "id": f"f{position}",
+            "mark": marks.get(f"f{position}"),
             "feeling": finding["feeling"],
             "detail": finding.get("detail", ""),
             "evidence": cite(finding),
@@ -63,8 +72,9 @@ def build_result(
     return {
         "topics": sorted(topics.values(), key=lambda t: t["mentions"][0]["evidence"][0]["start"]),
         "questions": [
-            {"question": q["question"], "reason": q.get("reason", ""), "evidence": cite(q)}
-            for q in analysis["questions"]
+            {"id": f"q{position}", "mark": marks.get(f"q{position}"),
+             "question": q["question"], "reason": q.get("reason", ""), "evidence": cite(q)}
+            for position, q in enumerate(analysis["questions"])
         ],
         "enough_evidence": analysis["enough_evidence"],
         "evidence_note": analysis.get("evidence_note", ""),
@@ -97,3 +107,11 @@ def search_topics(query: str, results: list[dict], feeling: str | None = None) -
                     "mentions": mentions,
                 })
     return hits
+
+
+def item_ids(analysis: dict) -> set[str]:
+    """The IDs a reviewer can mark: the kept findings and questions of this analysis."""
+    return (
+        {f"f{i}" for i in range(len(analysis["findings"]))}
+        | {f"q{i}" for i in range(len(analysis["questions"]))}
+    )

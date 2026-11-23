@@ -28,7 +28,7 @@ def test_groups_mentions_by_topic_in_time_order_with_quotes_from_transcript():
     assert [m["feeling"] for m in work["mentions"]] == ["happy", "sad"]  # time order: t3 before t1
     first = work["mentions"][0]["evidence"][0]
     assert first == {
-        "turn_id": "t3", "speaker": "client", "start": 2.0, "end": 6.0,
+        "turn_id": "t3", "mark": None, "speaker": "client", "start": 2.0, "end": 6.0,
         "quote": "I love training someone new.", "youtube_url": "https://youtu.be/abc?t=122s",
     }
 
@@ -63,3 +63,29 @@ def test_search_finds_a_topic_across_sessions_with_titles_and_filters_by_feeling
 
     assert [h["job_id"] for h in search_topics("work", sessions, feeling="happy")] == ["j2"]
     assert search_topics("holiday", sessions) == []
+
+
+def test_findings_and_questions_get_stable_ids_and_carry_the_reviewers_mark():
+    analysis = {
+        "findings": [
+            {"topic": "work", "feeling": "sad", "detail": "x", "client_turn_ids": ["t1"]},
+            {"topic": "work", "feeling": "happy", "detail": "y", "client_turn_ids": ["t3"]},
+        ],
+        "questions": [{"question": "What changed?", "reason": "r", "client_turn_ids": ["t1"]}],
+        "rejected": [], "enough_evidence": True,
+    }
+    mark = {"verdict": "disagree", "note": "more anxious than sad", "updated_at": "now"}
+    result = build_result(analysis, TURNS, ROLES, "https://youtu.be/abc", 0, marks={"f0": mark})
+
+    [work] = result["topics"]
+    by_id = {m["id"]: m for m in work["mentions"]}
+    assert set(by_id) == {"f0", "f1"}          # ids follow the analysis order, not the time order
+    assert by_id["f0"]["mark"] == mark and by_id["f1"]["mark"] is None
+    quote = {"verdict": "unsure", "note": "", "updated_at": "now"}
+    marked_quote = build_result(analysis, TURNS, ROLES, "https://youtu.be/abc", 0, marks={"t1": quote})
+    cited = {e["turn_id"]: e for m in marked_quote["topics"][0]["mentions"] for e in m["evidence"]}
+    assert cited["t1"]["mark"] == quote and cited["t3"]["mark"] is None
+    assert result["questions"][0]["id"] == "q0" and result["questions"][0]["mark"] is None
+
+    from services.api.results import item_ids
+    assert item_ids(analysis) == {"f0", "f1", "q0"}

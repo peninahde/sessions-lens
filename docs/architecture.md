@@ -173,6 +173,15 @@ The two paid steps are cached, so the same input with the same settings never co
 - Two identical jobs running at the same moment can both miss and both pay for a call.
 - The `cache` column was added with a small startup migration (`ALTER TABLE ... ADD COLUMN` if it is missing), so existing databases keep their data.
 
+## Review marks
+
+The reviewer records their own judgement next to the model's: `PUT /jobs/{id}/marks/{item_id}` with `{"verdict": "agree|disagree|unsure", "note": "..."}`, `DELETE` to remove it.
+
+- **What can be marked:** a finding (`f0`, `f1`, ...), a question (`q0`, ...) or any quote by its transcript turn ID (`t3`). Finding and question IDs are their positions in the job's checked analysis, which never changes for a job, so a mark cannot end up on the wrong item. Marking a finding does not mark the quotes it cites, and the reverse.
+- **Where they show:** `mark` appears on every mention, question and quote in `/result` and `/search`, and on every turn in `/transcript`. It is `null` when unmarked.
+- **Storage:** a `marks` table in SQLite (job, item, verdict, note, time), one mark per item, written only by the API. The note is never logged. Marks are checked against the job's own analysis or transcript (404 for an unknown ID, 409 if that part is not ready) and sit behind the same owner check as every job route.
+- **Reruns:** analysis is never re-run inside a job, so marks stay as long as the job exists. Submitting the excerpt again with other roles or a new prompt is a new job; its marks start empty.
+
 ## Topic search
 
 `GET /search?q=work[&feeling=sad]` finds examples of a topic across the caller's own finished sessions.

@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import re
 import sqlite3
 import uuid
 from contextlib import asynccontextmanager
@@ -14,7 +15,7 @@ from pydantic import BaseModel, Field, HttpUrl, ValidationError, model_validator
 
 from common import rabbit, storage
 from services.api.auth import hash_key, parse_users
-from services.api.results import build_result, search_topics
+from services.api.results import build_result, item_ids, search_topics
 from services.api.transcripts import check_roles, number_turns
 
 DB_PATH = os.environ.get("DB_PATH", "/data/sessions.db")
@@ -49,6 +50,14 @@ CREATE TABLE IF NOT EXISTS jobs (
     cache            TEXT,           -- JSON: per stage, whether a paid call was skipped ("hit") or made ("miss")
     created_at       TEXT NOT NULL,
     updated_at       TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS marks (
+    job_id     TEXT NOT NULL REFERENCES jobs(id),
+    item_id    TEXT NOT NULL,        -- f0, f1, ... for findings and q0, q1, ... for questions
+    verdict    TEXT NOT NULL CHECK (verdict IN ('agree', 'disagree', 'unsure')),
+    note       TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (job_id, item_id)
 );
 """
 
@@ -418,16 +427,25 @@ async def get_job(job: Job) -> dict:
 
 
 @router.get("/jobs/{job_id}/transcript")
-async def get_transcript(job: Job) -> dict:
+async def get_transcript(job: Job, request: Request) -> dict:
     if job["transcript_key"] is None:
         raise HTTPException(
             status_code=409,
             detail=f"transcript not ready yet (stage {job['stage']}, {job['status']})",
         )
-    return {"job_id": job["id"], "turns": await read_json(job["transcript_key"])}
+    marks = marks_of(request.app.state.db, job["id"])
+    turns = await read_json(job["transcript_key"])
+    return {"job_id": job["id"], "turns": [{**turn, "mark": marks.get(turn["id"])} for turn in turns]}
 
 
-async def finished_result(job: sqlite3.Row) -> dict:
+def marks_of(db: sqlite3.Connection, job_id: str) -> dict[str, dict]:
+    rows = db.execute(
+        "SELECT item_id, verdict, note, updated_at FROM marks WHERE job_id = ?", (job_id,)
+    ).fetchall()
+    return {r["item_id"]: {"verdict": r["verdict"], "note": r["note"], "updated_at": r["updated_at"]} for r in rows}
+
+
+async def finished_result(job: sqlite3.Row, db: sqlite3.Connection) -> dict:
     """The user-facing result of one finished job (shared by /result and /search)."""
     analysis, turns = await asyncio.gather(read_json(job["analysis_key"]), read_json(job["transcript_key"]))
     # Only sessions with media have a stored clip to play from.
@@ -436,7 +454,7 @@ async def finished_result(job: sqlite3.Row) -> dict:
         "job_id": job["id"],
         "title": job["title"],
         **build_result(analysis, turns, json.loads(job["roles"]), job["youtube_url"],
-                       job["start_seconds"], clip_link_path),
+                       job["start_seconds"], clip_link_path, marks_of(db, job["id"])),
     }
 
 
@@ -450,7 +468,7 @@ async def search(
     jobs = request.app.state.db.execute(
         "SELECT * FROM jobs WHERE owner = ? AND analysis_key IS NOT NULL ORDER BY created_at DESC", (user,)
     ).fetchall()
-    loaded = await asyncio.gather(*(finished_result(job) for job in jobs), return_exceptions=True)
+    loaded = await asyncio.gather(*(finished_result(job, request.app.state.db) for job in jobs), return_exceptions=True)
     # One session with a missing file must not hide the others; say how many were left out.
     results = [r for r in loaded if not isinstance(r, Exception)]
     return {
@@ -462,13 +480,58 @@ async def search(
 
 
 @router.get("/jobs/{job_id}/result")
-async def get_result(job: Job) -> dict:
+async def get_result(job: Job, request: Request) -> dict:
     if job["analysis_key"] is None:
         detail = f"result not ready yet (stage {job['stage']}, {job['status']})"
         if job["status"] == "failed":
             detail = f"the job failed at {job['stage']}: {job['reason']}"
         raise HTTPException(status_code=409, detail=detail)
-    return await finished_result(job)
+    return await finished_result(job, request.app.state.db)
+
+
+class MarkIn(BaseModel):
+    verdict: Literal["agree", "disagree", "unsure"]
+    note: str = Field(default="", max_length=1000)
+
+
+async def marked_item(job: sqlite3.Row, item_id: str) -> None:
+    """Fail unless this session has the thing being marked: a finding (f0) or question (q0) of its
+    finished analysis, or any quote, by transcript turn ID (t3)."""
+    if re.fullmatch(r"[fq]\d+", item_id):
+        if job["analysis_key"] is None:
+            raise HTTPException(status_code=409, detail="nothing to mark yet: the analysis is not finished")
+        known = item_ids(await read_json(job["analysis_key"]))
+    else:
+        if job["transcript_key"] is None:
+            raise HTTPException(status_code=409, detail="nothing to mark yet: the transcript is not ready")
+        known = {turn["id"] for turn in await read_json(job["transcript_key"])}
+    if item_id not in known:
+        raise HTTPException(status_code=404, detail="this session has no finding, question or quote with that id")
+
+
+@router.put("/jobs/{job_id}/marks/{item_id}")
+async def put_mark(job: Job, item_id: str, mark: MarkIn, request: Request) -> dict:
+    """The reviewer's own verdict on one finding (f0, ...), question (q0, ...) or quote (t3), with a note.
+    Marking again replaces the earlier mark. The note is stored but never logged."""
+    await marked_item(job, item_id)
+    db = request.app.state.db
+    db.execute(
+        """INSERT INTO marks (job_id, item_id, verdict, note, updated_at) VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(job_id, item_id) DO UPDATE SET
+               verdict = excluded.verdict, note = excluded.note, updated_at = excluded.updated_at""",
+        (job["id"], item_id, mark.verdict, mark.note, now()),
+    )
+    return {"job_id": job["id"], "item_id": item_id, **marks_of(db, job["id"])[item_id]}
+
+
+@router.delete("/jobs/{job_id}/marks/{item_id}")
+async def delete_mark(job: Job, item_id: str, request: Request) -> dict:
+    cursor = request.app.state.db.execute(
+        "DELETE FROM marks WHERE job_id = ? AND item_id = ?", (job["id"], item_id)
+    )
+    if cursor.rowcount == 0:
+        raise HTTPException(status_code=404, detail="no mark on that item")
+    return {"job_id": job["id"], "item_id": item_id, "removed": True}
 
 
 @router.get("/jobs/{job_id}/clip-link")

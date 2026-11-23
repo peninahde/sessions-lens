@@ -26,6 +26,8 @@ JOB_ROUTES = [
     ("GET", "/jobs/{id}/clip-link"),
     ("POST", "/jobs/{id}/roles"),
     ("PUT", "/jobs/{id}/media"),
+    ("PUT", "/jobs/{id}/marks/{item_id}"),
+    ("DELETE", "/jobs/{id}/marks/{item_id}"),
 ]
 
 
@@ -44,6 +46,8 @@ def call(method: str, path: str, key: str | None = None, **kwargs) -> httpx.Resp
     headers = {"X-API-Key": key} if key else {}
     if "/roles" in path:
         kwargs["json"] = {"A": "therapist", "B": "client"}
+    if "/marks/" in path and method == "PUT":
+        kwargs["json"] = {"verdict": "agree"}
     if path.endswith("/media"):
         kwargs["files"] = {"file": ("clip.mp4", b"not a real video", "video/mp4")}
     return httpx.request(method, API + path, headers=headers, timeout=15, **kwargs)
@@ -79,13 +83,13 @@ def test_missing_or_wrong_key_is_401_everywhere(sessions, key):
     assert call("GET", "/sessions", key).status_code == 401
     assert call("POST", "/sessions", key, json={"sessions": []}).status_code == 401
     for method, path in JOB_ROUTES:
-        assert call(method, path.format(id=sessions["clip"]), key).status_code == 401, (method, path)
+        assert call(method, path.format(id=sessions["clip"], item_id="f0"), key).status_code == 401, (method, path)
 
 
 @pytest.mark.parametrize("which", ["transcript", "clip"])
 @pytest.mark.parametrize(("method", "path"), JOB_ROUTES)
 def test_another_user_is_denied_on_every_job_route(sessions, which, method, path):
-    response = call(method, path.format(id=sessions[which]), KEYS["bob"])
+    response = call(method, path.format(id=sessions[which], item_id='f0'), KEYS["bob"])
     assert response.status_code == 403, (method, path, response.text)
     assert "another user" in response.json()["detail"]
 
@@ -122,3 +126,31 @@ def test_search_needs_a_key_and_never_crosses_users(sessions):
     alice_jobs = {s["job_id"] for s in call("GET", "/sessions", KEYS["alice"]).json()["sessions"]}
     assert {h["job_id"] for h in bob.json()["hits"]} .isdisjoint(alice_jobs)
     assert call("GET", "/search", KEYS["alice"]).status_code == 422  # q is required
+
+
+def test_nothing_can_be_marked_before_the_analysis_is_finished(sessions):
+    response = call("PUT", f"/jobs/{sessions['transcript']}/marks/f0", KEYS["alice"])
+    assert response.status_code == 409
+    assert "not finished" in response.json()["detail"]
+
+
+def test_a_quote_can_be_marked_by_turn_id_and_shows_in_the_transcript(sessions):
+    job = sessions["transcript"]
+    assert call("PUT", f"/jobs/{job}/marks/t99", KEYS["alice"]).status_code == 404
+    assert call("PUT", f"/jobs/{job}/marks/t2", KEYS["alice"]).status_code == 200  # the client turn
+    turns = call("GET", f"/jobs/{job}/transcript", KEYS["alice"]).json()["turns"]
+    assert {t["id"]: (t["mark"] or {}).get("verdict") for t in turns} == {"t1": None, "t2": "agree"}
+    assert call("DELETE", f"/jobs/{job}/marks/t2", KEYS["alice"]).status_code == 200
+
+
+def test_a_finished_result_loads_with_ids_and_marks(sessions):
+    """Skipped when alice has no finished session in the stack (finishing one needs a model call)."""
+    listing = call("GET", "/sessions", KEYS["alice"]).json()["sessions"]
+    finished = [s["job_id"] for s in listing if s["status"] == "finished"]
+    if not finished:
+        pytest.skip("no finished session in the stack")
+    response = call("GET", f"/jobs/{finished[0]}/result", KEYS["alice"])
+    assert response.status_code == 200
+    result = response.json()
+    assert all("id" in m and "mark" in m for t in result["topics"] for m in t["mentions"])
+    assert all("id" in q and "mark" in q for q in result["questions"])
