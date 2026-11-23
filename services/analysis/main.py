@@ -139,10 +139,14 @@ async def main() -> None:
         async with message.process(requeue=True):
             job = json.loads(message.body)
             job_id = job["job_id"]
+            started = datetime.now(UTC)
+            queued_at = job.get("queued_at")
+            waited = (started - datetime.fromisoformat(queued_at)).total_seconds() if queued_at else None
             with tracing.stage_span(
                 "analysis.process", message.headers, job_id, queue=rabbit.ANALYZE_QUEUE, attempt=rabbit.attempt(message),
-                # When the API queued it: the gap to this span's start is how long the job waited.
-                queued_at=job.get("queued_at"),
+                # When the API queued it, when this worker took it, and the wait between the two.
+                queued_at=queued_at, started_at=started.isoformat(),
+                queue_wait_seconds=None if waited is None else round(waited, 3),
             ) as span:
                 print(f"job {job_id}: analysis started", flush=True)
                 # The worker's own clock says when the job actually left the queue.

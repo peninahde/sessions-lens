@@ -85,3 +85,12 @@ def test_the_first_span_can_carry_the_http_request_attributes_new_relic_names_tr
     with tracing.root_span("job.submit", "job-1", **route):
         pass
     assert by_name(spans)["job.submit"].attributes["http.route"] == "/sessions"
+
+
+def test_a_queue_consumer_span_carries_the_standard_messaging_attributes(spans):
+    with tracing.stage_span("analysis.process", {}, "job-1", queue="analyze", attempt=1):
+        pass
+    attributes = by_name(spans)["analysis.process"].attributes
+    assert attributes["messaging.system"] == "rabbitmq"
+    assert attributes["messaging.destination.name"] == "analyze"
+    assert attributes["queue"] == "analyze"  # our own attribute stays too

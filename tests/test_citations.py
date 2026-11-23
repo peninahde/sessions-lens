@@ -55,3 +55,27 @@ def test_formats_exchanges_with_ids_and_roles():
         "[t1] THERAPIST: How has work been?\n"
         "[t2] CLIENT: I love the shifts when I train someone new."
     )
+
+
+def test_a_badly_shaped_model_answer_rejects_items_instead_of_crashing_the_job():
+    answer = {
+        "findings": [
+            "not an object",
+            {"topic": "work", "feeling": "sad", "client_turn_ids": [{"a": 1}]},   # an unhashable "ID"
+            {"topic": 5, "feeling": "sad", "client_turn_ids": ["t2"]},             # topic is not text
+            {"topic": "work", "feeling": "happy", "client_turn_ids": ["t2"]},      # the one good item
+        ],
+        "questions": [3, {"question": "  ", "reason": "", "client_turn_ids": ["t2"]}],
+    }
+    result = check_analysis(answer, TURNS, ROLES)
+
+    assert [f["feeling"] for f in result["findings"]] == ["happy"]
+    assert [r["reason"] for r in result["rejected"]] == [
+        "is not an object",
+        "cites a malformed turn ID (dict), not a turn ID",
+        "has no topic",
+        "is not an object",
+        "has no question text",
+    ]
+    for answer in (None, "text", {"findings": None, "questions": "x"}):   # whole answer the wrong shape
+        assert check_analysis(answer, TURNS, ROLES)["findings"] == []

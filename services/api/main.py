@@ -11,9 +11,10 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, Security, UploadFile
 from fastapi.responses import JSONResponse
 from fastapi.security import APIKeyHeader
-from pydantic import BaseModel, Field, HttpUrl, ValidationError, model_validator
+from pydantic import BaseModel, Field, HttpUrl, ValidationError, field_validator, model_validator
 
 from common import rabbit, storage, tracing
+from common.feelings import FEELINGS
 from services.api.auth import hash_key, parse_users
 from services.api.results import build_result, item_ids, search_topics
 from services.api.transcripts import check_roles, number_turns
@@ -235,6 +236,9 @@ class TurnIn(BaseModel):
     text: str = Field(max_length=10_000)
 
 
+YOUTUBE_HOSTS = {"www.youtube.com", "youtube.com", "m.youtube.com", "youtu.be"}
+
+
 class SessionIn(BaseModel):
     title: str = Field(min_length=1, max_length=200)
     youtube_url: HttpUrl
@@ -244,6 +248,21 @@ class SessionIn(BaseModel):
     # Only for source "transcript": the turns, and optionally the roles of their speakers.
     turns: list[TurnIn] | None = Field(default=None, max_length=5000)
     roles: dict[str, Role] | None = None
+
+    @field_validator("title")
+    @classmethod
+    def title_is_not_blank(cls, title: str) -> str:
+        if not title.strip():
+            raise ValueError("the title is blank")
+        return title.strip()
+
+    @field_validator("youtube_url")
+    @classmethod
+    def only_youtube_links(cls, url: HttpUrl) -> HttpUrl:
+        # Quote links open this URL, so it must really be a YouTube video link.
+        if url.scheme != "https" or url.host not in YOUTUBE_HOSTS:
+            raise ValueError("must be an https link to youtube.com or youtu.be")
+        return url
 
     @model_validator(mode="after")
     def turns_only_for_transcripts(self):
@@ -413,6 +432,8 @@ async def upload_media(file: UploadFile, request: Request, job: Job) -> dict:
         (now(), job_id),
     ).rowcount
     if not claimed:
+        if job["source"] == "transcript":
+            raise HTTPException(status_code=409, detail="this session was submitted as a transcript; it takes no media")
         raise HTTPException(status_code=409, detail="this job already has its media")
 
     # Seconds after the submit: the same trace, so upload, media and transcription read as one waterfall.
@@ -492,6 +513,11 @@ async def search(
     feeling: Annotated[str | None, Query(description="Only mentions with this feeling")] = None,
 ) -> dict:
     """Examples of a topic across the caller's own finished sessions, newest session first."""
+    q = q.strip()
+    if not q:
+        raise HTTPException(status_code=422, detail="q is blank")
+    if feeling is not None and feeling not in FEELINGS:
+        raise HTTPException(status_code=422, detail=f"unknown feeling; use one of: {', '.join(FEELINGS)}")
     jobs = request.app.state.db.execute(
         "SELECT * FROM jobs WHERE owner = ? AND analysis_key IS NOT NULL ORDER BY created_at DESC", (user,)
     ).fetchall()
@@ -580,6 +606,8 @@ async def get_clip_link(
             status_code=409,
             detail=f"the clip is not ready yet (stage {job['stage']}, {job['status']})",
         )
+    if at is not None and at > job["duration_seconds"]:
+        raise HTTPException(status_code=422, detail=f"at is after the end of the excerpt ({job['duration_seconds']:g} s)")
     url = storage.presigned_url(job["clip_key"], CLIP_LINK_SECONDS)
     if at is not None:
         url += f"#t={at}"  # a media fragment: the browser starts playing at this second

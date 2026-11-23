@@ -95,7 +95,13 @@ def _span(name: str, job_id: str, context, kind, links=(), **attributes):
 
 
 def stage_span(name: str, carrier, job_id: str, **attributes):
-    """A span that continues the trace found in `carrier` (message headers, or {"traceparent": ...})."""
+    """A span that continues the trace found in `carrier` (message headers, or {"traceparent": ...}).
+
+    With a `queue` attribute it is a message consumer: the standard messaging attributes are added so
+    New Relic names it after the queue instead of "unknown"."""
+    if attributes.get("queue"):
+        attributes = {"messaging.system": "rabbitmq", "messaging.destination.name": attributes["queue"],
+                      "messaging.operation": "process", **attributes}
     return _span(name, job_id, _context_from(carrier), SpanKind.CONSUMER, **attributes)
 
 
