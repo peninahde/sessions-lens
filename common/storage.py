@@ -14,14 +14,27 @@ from botocore.exceptions import BotoCoreError, ClientError
 BUCKET = "sessions"
 
 
-def client():
+def client(public: bool = False):
+    """public=True is only for signing links: the address a browser on this machine can reach."""
     return boto3.client(
         "s3",
-        endpoint_url=os.environ["S3_ENDPOINT"],
+        endpoint_url=os.environ["S3_PUBLIC_ENDPOINT" if public else "S3_ENDPOINT"],
         aws_access_key_id=os.environ["S3_ACCESS_KEY"],
         aws_secret_access_key=os.environ["S3_SECRET_KEY"],
         region_name="us-east-1",  # required by boto3, ignored by SeaweedFS
-        config=Config(s3={"addressing_style": "path"}),  # http://host/bucket/key, no DNS per bucket
+        # Path style: http://host/bucket/key, no DNS name per bucket.
+        config=Config(signature_version="s3v4", s3={"addressing_style": "path"}),
+    )
+
+
+def presigned_url(key: str, seconds: int) -> str:
+    """A link to one stored file that works for `seconds` seconds and then stops.
+
+    The signature covers the host name, so the link is signed for the public address
+    (127.0.0.1:8333), not the internal one (seaweedfs:8333). Signing makes no network call.
+    """
+    return client(public=True).generate_presigned_url(
+        "get_object", Params={"Bucket": BUCKET, "Key": key}, ExpiresIn=seconds
     )
 
 

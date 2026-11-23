@@ -135,3 +135,22 @@ fictional answer without model calls.
 (the model only supplies turn IDs) and groups mentions by topic in time order, so a change of feeling
 stays visible. `analysis_queued_at` (API) and `analysis_started_at` (worker clock) show how long a job
 waited for the analysis worker.
+
+## Users and access
+
+Two test users (`alice`, `bob`) come from one setting, `API_USERS=name:key,name:key`, and are written
+to the `users` table at API startup; only a SHA-256 hash of each key is stored. Every route except
+`/health` needs the key in an `X-API-Key` header (`401` if it is missing or wrong, with one message
+for both). The check is a dependency on the router, so a new route cannot forget it.
+
+Each job records its `owner`. Every `/jobs/{id}/...` route gets the job through one function that
+returns `404` for an unknown job and `403` for another user's job, and `GET /sessions` lists only the
+caller's own. `tests/test_access.py` checks that every job route is in its access table and that user 2
+is denied on all of them. Workers and queues never see users: messages carry only the job ID.
+
+`GET /jobs/{id}/clip-link[?at=SECONDS]` returns a signed SeaweedFS link to the stored clip that works for
+`CLIP_LINK_SECONDS` (default 600) and then answers `403 Request has expired`. The link is signed for the
+public address (`S3_PUBLIC_ENDPOINT`, 127.0.0.1:8333) because the signature covers the host name; `?at=`
+adds `#t=SECONDS`, so a browser starts playing at that moment of the excerpt. The link appears only in the
+response to the owner and is never logged. Transcript-only sessions have no stored clip (`409`).
+In a result, each quote of a media session carries `stored_clip_link`, a path to request a fresh link.

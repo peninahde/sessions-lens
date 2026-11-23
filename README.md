@@ -35,3 +35,16 @@ curl -X PUT http://127.0.0.1:8000/jobs/<job_id>/media -F "file=@samples/therapy_
 
 A transcript-only session uses `"source": "transcript"` with `turns` (`speaker`, `start`, `end`, `text`,
 seconds from the excerpt start) and optional `roles` (`{"A": "client", "B": "therapist"}`).
+
+## Test users
+
+Requests need an `X-API-Key` header. The local defaults (set `API_USERS` in `.env` to change them):
+
+| User | `X-API-Key` |
+|---|---|
+| alice | `alice-local-test-key` |
+| bob | `bob-local-test-key` |
+
+Each user sees only their own sessions; another user's job gets `403`.
+`GET /jobs/<job_id>/clip-link?at=53` returns a time-limited link to the stored clip (owner only).
+Run `uv run pytest` for the tests; the access tests also need the stack running (`docker compose up -d`).

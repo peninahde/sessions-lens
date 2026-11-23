@@ -15,27 +15,38 @@ def youtube_at(url: str, seconds: float) -> str:
     return urlunsplit(parts._replace(query=urlencode(query)))
 
 
-def evidence(turn_ids: list[str], turns_by_id: dict, roles: dict, youtube_url: str, start_seconds: float) -> list[dict]:
-    return [
-        {
+def evidence(
+    turn_ids: list[str], turns_by_id: dict, roles: dict, youtube_url: str, start_seconds: float,
+    clip_link_path: str | None = None,
+) -> list[dict]:
+    items = []
+    for turn_id in turn_ids:
+        turn = turns_by_id[turn_id]
+        item = {
             "turn_id": turn_id,
-            "speaker": roles[turns_by_id[turn_id]["speaker"]],
-            "start": turns_by_id[turn_id]["start"],
-            "end": turns_by_id[turn_id]["end"],
-            "quote": turns_by_id[turn_id]["text"],
+            "speaker": roles[turn["speaker"]],
+            "start": turn["start"],
+            "end": turn["end"],
+            "quote": turn["text"],
             # Excerpt time + where the excerpt starts = time in the original video.
-            "youtube_url": youtube_at(youtube_url, start_seconds + turns_by_id[turn_id]["start"]),
+            "youtube_url": youtube_at(youtube_url, start_seconds + turn["start"]),
         }
-        for turn_id in turn_ids
-    ]
+        if clip_link_path:
+            # Not a link itself: requesting it makes a fresh time-limited link for the owner.
+            item["stored_clip_link"] = f"{clip_link_path}?at={turn['start']}"
+        items.append(item)
+    return items
 
 
-def build_result(analysis: dict, turns: list[dict], roles: dict, youtube_url: str, start_seconds: float) -> dict:
+def build_result(
+    analysis: dict, turns: list[dict], roles: dict, youtube_url: str, start_seconds: float,
+    clip_link_path: str | None = None,
+) -> dict:
     """Group findings by topic, each topic's mentions in time order so a change of feeling shows."""
     turns_by_id = {turn["id"]: turn for turn in turns}
 
     def cite(item: dict) -> list[dict]:
-        return evidence(item["client_turn_ids"], turns_by_id, roles, youtube_url, start_seconds)
+        return evidence(item["client_turn_ids"], turns_by_id, roles, youtube_url, start_seconds, clip_link_path)
 
     topics: dict[str, dict] = {}
     for finding in analysis["findings"]:

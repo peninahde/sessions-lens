@@ -74,6 +74,12 @@ services:
     environment:
       <<: *s3-env
       RABBITMQ_URL: *rabbitmq-url
+      # Clip links are signed for the address a browser on this machine can reach.
+      S3_PUBLIC_ENDPOINT: http://127.0.0.1:8333
+      CLIP_LINK_SECONDS: ${CLIP_LINK_SECONDS:-600}
+      # The two test users, as name:key pairs. These local defaults are throwaway keys for a stack
+      # that only listens on 127.0.0.1; set API_USERS in .env to use different ones.
+      API_USERS: "${API_USERS:-alice:alice-local-test-key,bob:bob-local-test-key}"
     ports:
       - "127.0.0.1:8000:8000"
     volumes:

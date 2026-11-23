@@ -38,7 +38,9 @@ async def process_media(job: dict, workdir: Path) -> dict:
             "-c:v", "libx264", "-preset", "veryfast", "-c:a", "aac", str(clip),
         )
         clip_key = storage.job_key(job["job_id"], "clip.mp4")
-        await asyncio.to_thread(s3.upload_file, str(clip), storage.BUCKET, clip_key)
+        await asyncio.to_thread(
+            s3.upload_file, str(clip), storage.BUCKET, clip_key, ExtraArgs={"ContentType": "video/mp4"}
+        )
     else:
         # A pre-cut clip is used as supplied: no copy, the original is the clip.
         clip, clip_key = original, job["original_key"]
@@ -47,7 +49,9 @@ async def process_media(job: dict, workdir: Path) -> dict:
     audio = workdir / "audio.flac"
     await ffmpeg("-i", str(clip), "-vn", "-ac", "1", "-ar", "16000", str(audio))
     audio_key = storage.job_key(job["job_id"], "audio.flac")
-    await asyncio.to_thread(s3.upload_file, str(audio), storage.BUCKET, audio_key)
+    await asyncio.to_thread(
+        s3.upload_file, str(audio), storage.BUCKET, audio_key, ExtraArgs={"ContentType": "audio/flac"}
+    )
 
     return {"clip": clip_key, "audio": audio_key}
 

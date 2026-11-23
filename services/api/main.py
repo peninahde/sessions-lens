@@ -4,24 +4,32 @@ import os
 import sqlite3
 import uuid
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
-from typing import Literal
+from datetime import UTC, datetime, timedelta
+from typing import Annotated, Literal
 
-from fastapi import FastAPI, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, Security, UploadFile
 from fastapi.responses import JSONResponse
+from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, Field, HttpUrl, ValidationError, model_validator
 
 from common import rabbit, storage
+from services.api.auth import hash_key, parse_users
 from services.api.results import build_result
 from services.api.transcripts import check_roles, number_turns
 
 DB_PATH = os.environ.get("DB_PATH", "/data/sessions.db")
 MAX_UPLOAD_BYTES = 1024**3  # 1 GiB; the full sample videos are under 100 MB
 MAX_BATCH = 20  # sessions per POST /sessions
+CLIP_LINK_SECONDS = int(os.environ.get("CLIP_LINK_SECONDS", "600"))  # how long a clip link works
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS users (
+    name     TEXT PRIMARY KEY,
+    key_hash TEXT NOT NULL UNIQUE    -- SHA-256 of the API key; the key itself is never stored
+);
 CREATE TABLE IF NOT EXISTS jobs (
     id               TEXT PRIMARY KEY,
+    owner            TEXT NOT NULL REFERENCES users(name),
     title            TEXT NOT NULL,
     youtube_url      TEXT NOT NULL,
     start_seconds    REAL NOT NULL,  -- where the excerpt starts in the YouTube video
@@ -40,7 +48,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     analysis_started_at TEXT,        -- when the analysis worker took it (worker's clock)
     created_at       TEXT NOT NULL,
     updated_at       TEXT NOT NULL
-)
+);
 """
 
 ATTACH_HINT = {
@@ -61,7 +69,6 @@ async def read_json(key: str):
         lambda: storage.client().get_object(Bucket=storage.BUCKET, Key=key)["Body"].read()
     )
     return json.loads(body)
-
 
 
 async def save_transcript(job_id: str, turns: list[dict]) -> str:
@@ -86,11 +93,20 @@ async def queue_analysis(request: Request, job_id: str, transcript_key: str, rol
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # ponytail: one connection, used only from the event loop thread (all routes are async).
-    # isolation_level=None means each statement commits on its own.
+    # ponytail: one connection, used only from the event loop thread (all routes and
+    # dependencies are async). isolation_level=None means each statement commits on its own.
     db = sqlite3.connect(DB_PATH, isolation_level=None)
     db.row_factory = sqlite3.Row
-    db.execute(SCHEMA)
+    db.execute("PRAGMA foreign_keys = ON")
+    db.executescript(SCHEMA)
+
+    # The test users come from one setting. Starting again with a changed key replaces the hash.
+    for name, key in parse_users(os.environ["API_USERS"]).items():
+        db.execute(
+            "INSERT INTO users (name, key_hash) VALUES (?, ?) "
+            "ON CONFLICT(name) DO UPDATE SET key_hash = excluded.key_hash",
+            (name, hash_key(key)),
+        )
 
     await asyncio.to_thread(storage.ensure_bucket)
 
@@ -128,6 +144,41 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="sessions-lens Session API", lifespan=lifespan)
+
+# Everything except /health needs a valid key. Putting the check on the router means a new route
+# cannot forget it. The dependencies below are `async` on purpose: a plain `def` dependency would
+# run in a worker thread, and the one SQLite connection must stay on the event loop thread.
+api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
+
+
+async def current_user(request: Request, key: Annotated[str | None, Security(api_key_header)]) -> str:
+    """Who is calling, from the X-API-Key header."""
+    if key:
+        row = request.app.state.db.execute(
+            "SELECT name FROM users WHERE key_hash = ?", (hash_key(key),)
+        ).fetchone()
+        if row:
+            return row["name"]
+    # One message for "missing" and "wrong", so it never helps guess a key.
+    raise HTTPException(status_code=401, detail="missing or invalid X-API-Key header")
+
+
+User = Annotated[str, Depends(current_user)]
+
+
+async def job_of_caller(job_id: str, request: Request, user: User) -> sqlite3.Row:
+    """The one place that decides who may touch a job: every /jobs/{job_id}/... route uses it."""
+    row = request.app.state.db.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="job not found")
+    if row["owner"] != user:
+        raise HTTPException(status_code=403, detail="this session belongs to another user")
+    return row
+
+
+Job = Annotated[sqlite3.Row, Depends(job_of_caller)]
+
+router = APIRouter(dependencies=[Depends(current_user)])
 
 
 class TurnIn(BaseModel):
@@ -173,8 +224,8 @@ def validation_message(error: ValidationError) -> str:
     )
 
 
-@app.post("/sessions")
-async def submit_sessions(batch: BatchIn, request: Request) -> JSONResponse:
+@router.post("/sessions")
+async def submit_sessions(batch: BatchIn, request: Request, user: User) -> JSONResponse:
     """Submit one or more titled sessions. Every valid item gets its own job ID right away;
     an invalid item gets an error with its position, and the valid ones are still processed."""
     results = []
@@ -182,7 +233,7 @@ async def submit_sessions(batch: BatchIn, request: Request) -> JSONResponse:
         title = item.get("title")
         try:
             session = SessionIn.model_validate(item)
-            created = await create_job(session, request)
+            created = await create_job(session, request, user)
         except ValidationError as error:
             results.append({"index": index, "title": title, "error": validation_message(error)})
         except ValueError as error:
@@ -196,16 +247,16 @@ async def submit_sessions(batch: BatchIn, request: Request) -> JSONResponse:
     )
 
 
-async def create_job(session: SessionIn, request: Request) -> dict:
+async def create_job(session: SessionIn, request: Request, user: str) -> dict:
     job_id = str(uuid.uuid4())
     timestamp = now()
     if session.source == "transcript":
-        return await submit_transcript(session, job_id, timestamp, request)
+        return await submit_transcript(session, job_id, timestamp, request, user)
     request.app.state.db.execute(
-        """INSERT INTO jobs (id, title, youtube_url, start_seconds, duration_seconds, source,
+        """INSERT INTO jobs (id, owner, title, youtube_url, start_seconds, duration_seconds, source,
                              stage, status, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, 'upload', 'waiting', ?, ?)""",
-        (job_id, session.title, str(session.youtube_url), session.start_seconds,
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'upload', 'waiting', ?, ?)""",
+        (job_id, user, session.title, str(session.youtube_url), session.start_seconds,
          session.duration_seconds, session.source, timestamp, timestamp),
     )
     return {
@@ -217,7 +268,9 @@ async def create_job(session: SessionIn, request: Request) -> dict:
     }
 
 
-async def submit_transcript(session: SessionIn, job_id: str, timestamp: str, request: Request) -> dict:
+async def submit_transcript(
+    session: SessionIn, job_id: str, timestamp: str, request: Request, user: str
+) -> dict:
     """A session given as timestamped turns skips media and transcription.
 
     With roles it goes straight to analysis; without, it waits for roles like a Deepgram job.
@@ -230,10 +283,10 @@ async def submit_transcript(session: SessionIn, job_id: str, timestamp: str, req
     transcript_key = await save_transcript(job_id, turns)
     stage = "analysis" if session.roles else "roles"
     request.app.state.db.execute(
-        """INSERT INTO jobs (id, title, youtube_url, start_seconds, duration_seconds, source,
+        """INSERT INTO jobs (id, owner, title, youtube_url, start_seconds, duration_seconds, source,
                              stage, status, transcript_key, roles, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, 'transcript', ?, 'waiting', ?, ?, ?, ?)""",
-        (job_id, session.title, str(session.youtube_url), session.start_seconds,
+           VALUES (?, ?, ?, ?, ?, ?, 'transcript', ?, 'waiting', ?, ?, ?, ?)""",
+        (job_id, user, session.title, str(session.youtube_url), session.start_seconds,
          session.duration_seconds, stage, transcript_key,
          json.dumps(session.roles) if session.roles else None, timestamp, timestamp),
     )
@@ -242,34 +295,33 @@ async def submit_transcript(session: SessionIn, job_id: str, timestamp: str, req
     return {"job_id": job_id, "turns": len(turns), "stage": stage, "status": "waiting"}
 
 
-@app.get("/sessions")
-async def list_sessions(request: Request) -> dict:
-    """The session library, newest first. ponytail: lists every job until users exist,
-    then only the caller's own; no pagination until there are enough sessions to need it."""
+@router.get("/sessions")
+async def list_sessions(request: Request, user: User) -> dict:
+    """The caller's own sessions, newest first. ponytail: no pagination until there are
+    enough sessions to need it."""
     rows = request.app.state.db.execute(
         "SELECT id, title, source, stage, status, reason, created_at, updated_at "
-        "FROM jobs ORDER BY created_at DESC"
+        "FROM jobs WHERE owner = ? ORDER BY created_at DESC",
+        (user,),
     ).fetchall()
     return {"sessions": [{"job_id": row["id"], **{k: row[k] for k in row.keys() if k != "id"}} for row in rows]}
 
 
-@app.post("/jobs/{job_id}/roles", status_code=202)
-async def confirm_roles(job_id: str, roles: dict[str, Role], request: Request) -> dict:
+@router.post("/jobs/{job_id}/roles", status_code=202)
+async def confirm_roles(roles: dict[str, Role], request: Request, job: Job) -> dict:
     """The owner says which speaker label is the client and which the therapist.
 
     Body example: {"speaker_0": "therapist", "speaker_1": "client"}
     """
     db = request.app.state.db
-    row = db.execute("SELECT stage, status, transcript_key FROM jobs WHERE id = ?", (job_id,)).fetchone()
-    if row is None:
-        raise HTTPException(status_code=404, detail="job not found")
-    if (row["stage"], row["status"]) != ("roles", "waiting"):
+    job_id = job["id"]
+    if (job["stage"], job["status"]) != ("roles", "waiting"):
         raise HTTPException(
             status_code=409,
-            detail=f"roles can only be confirmed while the job waits for them (now {row['stage']}, {row['status']})",
+            detail=f"roles can only be confirmed while the job waits for them (now {job['stage']}, {job['status']})",
         )
     try:
-        check_roles(roles, await read_json(row["transcript_key"]))
+        check_roles(roles, await read_json(job["transcript_key"]))
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error))
 
@@ -281,13 +333,14 @@ async def confirm_roles(job_id: str, roles: dict[str, Role], request: Request) -
     ).rowcount
     if not claimed:
         raise HTTPException(status_code=409, detail="roles were already confirmed")
-    await queue_analysis(request, job_id, row["transcript_key"], roles)
+    await queue_analysis(request, job_id, job["transcript_key"], roles)
     return {"job_id": job_id, "stage": "analysis", "status": "waiting"}
 
 
-@app.put("/jobs/{job_id}/media", status_code=202)
-async def upload_media(job_id: str, file: UploadFile, request: Request) -> dict:
+@router.put("/jobs/{job_id}/media", status_code=202)
+async def upload_media(file: UploadFile, request: Request, job: Job) -> dict:
     db = request.app.state.db
+    job_id = job["id"]
     if not (file.content_type or "").startswith(("video/", "audio/")):
         raise HTTPException(status_code=415, detail="attach a video or audio file")
     if file.size is not None and file.size > MAX_UPLOAD_BYTES:
@@ -299,15 +352,16 @@ async def upload_media(job_id: str, file: UploadFile, request: Request) -> dict:
         "WHERE id = ? AND stage = 'upload' AND status = 'waiting'",
         (now(), job_id),
     ).rowcount
-    job = db.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
-    if job is None:
-        raise HTTPException(status_code=404, detail="job not found")
     if not claimed:
         raise HTTPException(status_code=409, detail="this job already has its media")
 
     key = storage.job_key(job_id, "original.mp4")
     try:
-        await asyncio.to_thread(storage.client().upload_fileobj, file.file, storage.BUCKET, key)
+        # The stored content type lets a browser play the clip from a signed link.
+        await asyncio.to_thread(
+            storage.client().upload_fileobj, file.file, storage.BUCKET, key,
+            ExtraArgs={"ContentType": file.content_type},
+        )
     except Exception:
         # Put the job back so the user can retry the upload.
         db.execute("UPDATE jobs SET status = 'waiting', updated_at = ? WHERE id = ?", (now(), job_id))
@@ -328,44 +382,69 @@ async def upload_media(job_id: str, file: UploadFile, request: Request) -> dict:
     return {"job_id": job_id, "stage": "media", "status": "waiting"}
 
 
-@app.get("/jobs/{job_id}")
-async def get_job(job_id: str, request: Request) -> dict:
-    row = request.app.state.db.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
-    if row is None:
-        raise HTTPException(status_code=404, detail="job not found")
-    job = dict(row)
-    job["roles"] = json.loads(job["roles"]) if job["roles"] else None
-    return job
+@router.get("/jobs/{job_id}")
+async def get_job(job: Job) -> dict:
+    result = dict(job)
+    result["roles"] = json.loads(result["roles"]) if result["roles"] else None
+    return result
 
 
-@app.get("/jobs/{job_id}/transcript")
-async def get_transcript(job_id: str, request: Request) -> dict:
-    row = request.app.state.db.execute(
-        "SELECT stage, status, transcript_key FROM jobs WHERE id = ?", (job_id,)
-    ).fetchone()
-    if row is None:
-        raise HTTPException(status_code=404, detail="job not found")
-    if row["transcript_key"] is None:
+@router.get("/jobs/{job_id}/transcript")
+async def get_transcript(job: Job) -> dict:
+    if job["transcript_key"] is None:
         raise HTTPException(
             status_code=409,
-            detail=f"transcript not ready yet (stage {row['stage']}, {row['status']})",
+            detail=f"transcript not ready yet (stage {job['stage']}, {job['status']})",
         )
-    return {"job_id": job_id, "turns": await read_json(row["transcript_key"])}
+    return {"job_id": job["id"], "turns": await read_json(job["transcript_key"])}
 
 
-@app.get("/jobs/{job_id}/result")
-async def get_result(job_id: str, request: Request) -> dict:
-    row = request.app.state.db.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
-    if row is None:
-        raise HTTPException(status_code=404, detail="job not found")
-    if row["analysis_key"] is None:
-        detail = f"result not ready yet (stage {row['stage']}, {row['status']})"
-        if row["status"] == "failed":
-            detail = f"the job failed at {row['stage']}: {row['reason']}"
+@router.get("/jobs/{job_id}/result")
+async def get_result(job: Job) -> dict:
+    if job["analysis_key"] is None:
+        detail = f"result not ready yet (stage {job['stage']}, {job['status']})"
+        if job["status"] == "failed":
+            detail = f"the job failed at {job['stage']}: {job['reason']}"
         raise HTTPException(status_code=409, detail=detail)
-    analysis, turns = await asyncio.gather(read_json(row["analysis_key"]), read_json(row["transcript_key"]))
+    analysis, turns = await asyncio.gather(read_json(job["analysis_key"]), read_json(job["transcript_key"]))
+    # Only sessions with media have a stored clip to play from.
+    clip_link_path = None if job["source"] == "transcript" else f"/jobs/{job['id']}/clip-link"
     return {
-        "job_id": job_id,
-        "title": row["title"],
-        **build_result(analysis, turns, json.loads(row["roles"]), row["youtube_url"], row["start_seconds"]),
+        "job_id": job["id"],
+        "title": job["title"],
+        **build_result(analysis, turns, json.loads(job["roles"]), job["youtube_url"],
+                       job["start_seconds"], clip_link_path),
     }
+
+
+@router.get("/jobs/{job_id}/clip-link")
+async def get_clip_link(
+    job: Job, at: Annotated[float | None, Query(ge=0, description="Open at this second of the excerpt")] = None,
+) -> dict:
+    """A link to the stored clip that stops working after a few minutes. Only the owner can get one.
+
+    The link is only ever returned to the caller, never logged or put in a message.
+    """
+    if job["source"] == "transcript":
+        raise HTTPException(
+            status_code=409,
+            detail="this session was submitted as a transcript, so there is no stored clip; "
+                   "its quotes link to the YouTube video",
+        )
+    if job["clip_key"] is None:
+        raise HTTPException(
+            status_code=409,
+            detail=f"the clip is not ready yet (stage {job['stage']}, {job['status']})",
+        )
+    url = storage.presigned_url(job["clip_key"], CLIP_LINK_SECONDS)
+    if at is not None:
+        url += f"#t={at}"  # a media fragment: the browser starts playing at this second
+    return {
+        "job_id": job["id"],
+        "url": url,
+        "valid_for_seconds": CLIP_LINK_SECONDS,
+        "expires_at": (datetime.now(UTC) + timedelta(seconds=CLIP_LINK_SECONDS)).isoformat(),
+    }
+
+
+app.include_router(router)

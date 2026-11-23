@@ -31,3 +31,16 @@ def test_groups_mentions_by_topic_in_time_order_with_quotes_from_transcript():
         "turn_id": "t3", "speaker": "client", "start": 2.0, "end": 6.0,
         "quote": "I love training someone new.", "youtube_url": "https://youtu.be/abc?t=122s",
     }
+
+
+def test_media_sessions_point_each_quote_at_a_stored_clip_link():
+    analysis = {
+        "findings": [{"topic": "work", "feeling": "happy", "detail": "y", "client_turn_ids": ["t3"]}],
+        "questions": [], "rejected": [], "enough_evidence": True,
+    }
+    with_clip = build_result(analysis, TURNS, ROLES, "https://youtu.be/abc", 120, "/jobs/j1/clip-link")
+    assert with_clip["topics"][0]["mentions"][0]["evidence"][0]["stored_clip_link"] == "/jobs/j1/clip-link?at=2.0"
+
+    # Transcript-only sessions have no stored clip, so no such key appears.
+    without_clip = build_result(analysis, TURNS, ROLES, "https://youtu.be/abc", 120)
+    assert "stored_clip_link" not in without_clip["topics"][0]["mentions"][0]["evidence"][0]
