@@ -64,3 +64,28 @@ flowchart LR
 
 Workers report every stage on `job.events`. Only the API writes to SQLite.
 Messages carry the job ID, storage locations and trace context. They never contain keys or transcript text.
+
+## Job stages
+
+A job has one current stage and a status (`waiting`, `running`, `finished`, `failed`, with a reason on failure).
+
+| Stage | Waiting means | Moves on when |
+|---|---|---|
+| `upload` | The API told the user which file to attach | `PUT /jobs/{id}/media` stores the original in S3 |
+| `media` | The job is on the `media` queue | The media worker saved the clip and audio |
+| `transcription` | The job is on the `transcribe` queue | The transcription worker saved the turns |
+
+## Messages
+
+All messages are JSON, persistent, on durable queues. They carry IDs and storage locations only.
+
+| Queue | Sender | Body |
+|---|---|---|
+| `media` | API | `job_id`, `original_key`, `source` (`full_video` or `clip`), `start_seconds`, `duration_seconds` |
+| `transcribe` | Media worker | `job_id`, `audio_key` |
+| `job.events` | Workers | `job_id`, `stage`, `status`, optional `reason`, optional `files` (`clip`, `audio` keys) |
+
+## Storage layout
+
+Bucket `sessions`, one folder per job: `jobs/{job_id}/original.mp4`, `clip.mp4` (only when cut from a
+full video; a pre-cut clip is used as supplied), `audio.flac` (16 kHz mono, for transcription).

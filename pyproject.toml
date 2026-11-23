@@ -8,11 +8,14 @@ dependencies = []
 [dependency-groups]
 api = [
     "aio-pika>=10.2",
+    "boto3>=1.44.9",
     "fastapi>=0.115",
+    "python-multipart>=0.0.34",
     "uvicorn>=0.32",
 ]
 media = [
     "aio-pika>=10.2",
+    "boto3>=1.44.9",
 ]
 transcription = []
 analysis = []

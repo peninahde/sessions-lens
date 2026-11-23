@@ -3,6 +3,12 @@ name: sessions-lens
 # AMQP address of RabbitMQ inside the Compose network ("rabbitmq" is the service name).
 x-rabbitmq-url: &rabbitmq-url amqp://${RABBITMQ_USER:-sessions}:${RABBITMQ_PASSWORD:-sessions-local}@rabbitmq:5672/
 
+# S3 settings for services that read or write files in SeaweedFS.
+x-s3-env: &s3-env
+  S3_ENDPOINT: http://seaweedfs:8333
+  S3_ACCESS_KEY: ${S3_ACCESS_KEY:-sessions}
+  S3_SECRET_KEY: ${S3_SECRET_KEY:-sessions-local-secret}
+
 x-worker: &worker
   restart: unless-stopped
   depends_on:
@@ -66,6 +72,7 @@ services:
       seaweedfs:
         condition: service_healthy
     environment:
+      <<: *s3-env
       RABBITMQ_URL: *rabbitmq-url
     ports:
       - "127.0.0.1:8000:8000"
@@ -83,6 +90,7 @@ services:
       context: .
       dockerfile: services/media/Dockerfile
     environment:
+      <<: *s3-env
       RABBITMQ_URL: *rabbitmq-url
 
   transcription:

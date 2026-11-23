@@ -7,6 +7,7 @@ import os
 import aio_pika
 
 MEDIA_QUEUE = "media"
+TRANSCRIBE_QUEUE = "transcribe"
 EVENTS_QUEUE = "job.events"
 
 
@@ -28,7 +29,7 @@ async def connect() -> aio_pika.abc.AbstractRobustConnection:
 
 async def declare_queues(channel: aio_pika.abc.AbstractChannel) -> None:
     """Create the queues if they are missing. Durable queues survive a broker restart."""
-    for name in (MEDIA_QUEUE, EVENTS_QUEUE):
+    for name in (MEDIA_QUEUE, TRANSCRIBE_QUEUE, EVENTS_QUEUE):
         await channel.declare_queue(name, durable=True)
 
 
