@@ -8,9 +8,10 @@ from datetime import UTC, datetime
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Request, UploadFile
-from pydantic import BaseModel, Field, HttpUrl
+from pydantic import BaseModel, Field, HttpUrl, model_validator
 
 from common import rabbit, storage
+from services.api.transcripts import check_roles, number_turns
 
 DB_PATH = os.environ.get("DB_PATH", "/data/sessions.db")
 MAX_UPLOAD_BYTES = 1024**3  # 1 GiB; the full sample videos are under 100 MB
@@ -22,7 +23,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     youtube_url      TEXT NOT NULL,
     start_seconds    REAL NOT NULL,  -- where the excerpt starts in the YouTube video
     duration_seconds REAL NOT NULL,
-    source           TEXT NOT NULL CHECK (source IN ('full_video', 'clip')),
+    source           TEXT NOT NULL CHECK (source IN ('full_video', 'clip', 'transcript')),
     stage            TEXT NOT NULL,
     status           TEXT NOT NULL CHECK (status IN ('waiting', 'running', 'finished', 'failed')),
     reason           TEXT,
@@ -30,6 +31,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     clip_key         TEXT,
     audio_key        TEXT,
     transcript_key   TEXT,
+    roles            TEXT,           -- JSON map of speaker label to 'client' or 'therapist'
     created_at       TEXT NOT NULL,
     updated_at       TEXT NOT NULL
 )
@@ -43,6 +45,33 @@ ATTACH_HINT = {
 
 def now() -> str:
     return datetime.now(UTC).isoformat()
+
+
+Role = Literal["client", "therapist"]
+
+
+async def read_transcript(key: str) -> list[dict]:
+    body = await asyncio.to_thread(
+        lambda: storage.client().get_object(Bucket=storage.BUCKET, Key=key)["Body"].read()
+    )
+    return json.loads(body)
+
+
+async def save_transcript(job_id: str, turns: list[dict]) -> str:
+    key = storage.job_key(job_id, "transcript.json")
+    await asyncio.to_thread(
+        storage.client().put_object, Bucket=storage.BUCKET, Key=key,
+        Body=json.dumps(turns).encode(), ContentType="application/json",
+    )
+    return key
+
+
+async def queue_analysis(request: Request, job_id: str, transcript_key: str, roles: dict) -> None:
+    """Hand the job to the analysis worker. The durable queue keeps it until a worker takes it,
+    even if no analysis worker is running right now."""
+    await rabbit.publish(request.app.state.channel, rabbit.ANALYZE_QUEUE, {
+        "job_id": job_id, "transcript_key": transcript_key, "roles": roles,
+    })
 
 
 @asynccontextmanager
@@ -86,12 +115,30 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="sessions-lens Session API", lifespan=lifespan)
 
 
+class TurnIn(BaseModel):
+    speaker: str = Field(min_length=1, max_length=50)
+    start: float = Field(ge=0, description="Seconds from the start of the excerpt")
+    end: float = Field(gt=0)
+    text: str = Field(max_length=10_000)
+
+
 class SessionIn(BaseModel):
     title: str = Field(min_length=1, max_length=200)
     youtube_url: HttpUrl
     start_seconds: float = Field(ge=0, description="Excerpt start in the YouTube video")
     duration_seconds: float = Field(gt=0, le=3600)
-    source: Literal["full_video", "clip"]
+    source: Literal["full_video", "clip", "transcript"]
+    # Only for source "transcript": the turns, and optionally the roles of their speakers.
+    turns: list[TurnIn] | None = Field(default=None, max_length=5000)
+    roles: dict[str, Role] | None = None
+
+    @model_validator(mode="after")
+    def turns_only_for_transcripts(self):
+        if self.source == "transcript" and not self.turns:
+            raise ValueError("a transcript session needs turns")
+        if self.source != "transcript" and (self.turns or self.roles):
+            raise ValueError("turns and roles are only for source 'transcript'; media gets roles later")
+        return self
 
 
 @app.get("/health")
@@ -103,6 +150,8 @@ async def health() -> dict:
 async def submit_session(session: SessionIn, request: Request) -> dict:
     job_id = str(uuid.uuid4())
     timestamp = now()
+    if session.source == "transcript":
+        return await submit_transcript(session, job_id, timestamp, request)
     request.app.state.db.execute(
         """INSERT INTO jobs (id, title, youtube_url, start_seconds, duration_seconds, source,
                              stage, status, created_at, updated_at)
@@ -115,6 +164,65 @@ async def submit_session(session: SessionIn, request: Request) -> dict:
         "attach": ATTACH_HINT[session.source],
         "upload_to": f"PUT /jobs/{job_id}/media (multipart form field 'file')",
     }
+
+
+async def submit_transcript(session: SessionIn, job_id: str, timestamp: str, request: Request) -> dict:
+    """A session given as timestamped turns skips media and transcription.
+
+    With roles it goes straight to analysis; without, it waits for roles like a Deepgram job.
+    """
+    try:
+        turns = number_turns([t.model_dump() for t in session.turns], session.duration_seconds)
+        if session.roles:
+            check_roles(session.roles, turns)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error))
+
+    transcript_key = await save_transcript(job_id, turns)
+    stage = "analysis" if session.roles else "roles"
+    request.app.state.db.execute(
+        """INSERT INTO jobs (id, title, youtube_url, start_seconds, duration_seconds, source,
+                             stage, status, transcript_key, roles, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, 'transcript', ?, 'waiting', ?, ?, ?, ?)""",
+        (job_id, session.title, str(session.youtube_url), session.start_seconds,
+         session.duration_seconds, stage, transcript_key,
+         json.dumps(session.roles) if session.roles else None, timestamp, timestamp),
+    )
+    if session.roles:
+        await queue_analysis(request, job_id, transcript_key, session.roles)
+    return {"job_id": job_id, "turns": len(turns), "stage": stage, "status": "waiting"}
+
+
+@app.post("/jobs/{job_id}/roles", status_code=202)
+async def confirm_roles(job_id: str, roles: dict[str, Role], request: Request) -> dict:
+    """The owner says which speaker label is the client and which the therapist.
+
+    Body example: {"speaker_0": "therapist", "speaker_1": "client"}
+    """
+    db = request.app.state.db
+    row = db.execute("SELECT stage, status, transcript_key FROM jobs WHERE id = ?", (job_id,)).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="job not found")
+    if (row["stage"], row["status"]) != ("roles", "waiting"):
+        raise HTTPException(
+            status_code=409,
+            detail=f"roles can only be confirmed while the job waits for them (now {row['stage']}, {row['status']})",
+        )
+    try:
+        check_roles(roles, await read_transcript(row["transcript_key"]))
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error))
+
+    # Claim the change in one statement, so two confirmations cannot both queue analysis.
+    claimed = db.execute(
+        "UPDATE jobs SET stage = 'analysis', status = 'waiting', roles = ?, updated_at = ? "
+        "WHERE id = ? AND stage = 'roles' AND status = 'waiting'",
+        (json.dumps(roles), now(), job_id),
+    ).rowcount
+    if not claimed:
+        raise HTTPException(status_code=409, detail="roles were already confirmed")
+    await queue_analysis(request, job_id, row["transcript_key"], roles)
+    return {"job_id": job_id, "stage": "analysis", "status": "waiting"}
 
 
 @app.put("/jobs/{job_id}/media", status_code=202)
@@ -165,7 +273,9 @@ async def get_job(job_id: str, request: Request) -> dict:
     row = request.app.state.db.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
     if row is None:
         raise HTTPException(status_code=404, detail="job not found")
-    return dict(row)
+    job = dict(row)
+    job["roles"] = json.loads(job["roles"]) if job["roles"] else None
+    return job
 
 
 @app.get("/jobs/{job_id}/transcript")
@@ -180,7 +290,4 @@ async def get_transcript(job_id: str, request: Request) -> dict:
             status_code=409,
             detail=f"transcript not ready yet (stage {row['stage']}, {row['status']})",
         )
-    body = await asyncio.to_thread(
-        lambda: storage.client().get_object(Bucket=storage.BUCKET, Key=row["transcript_key"])["Body"].read()
-    )
-    return {"job_id": job_id, "turns": json.loads(body)}
+    return {"job_id": job_id, "turns": await read_transcript(row["transcript_key"])}

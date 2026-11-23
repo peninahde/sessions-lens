@@ -74,7 +74,8 @@ A job has one current stage and a status (`waiting`, `running`, `finished`, `fai
 | `upload` | The API told the user which file to attach | `PUT /jobs/{id}/media` stores the original in S3 |
 | `media` | The job is on the `media` queue | The media worker saved the clip and audio |
 | `transcription` | The job is on the `transcribe` queue | The transcription worker saved the turns |
-| `roles` | The transcript is readable; the owner must confirm who is client and therapist | The owner confirms the roles (next slice) |
+| `roles` | The transcript is readable; the owner must confirm who is client and therapist | `POST /jobs/{id}/roles` queues the job on `analyze` |
+| `analysis` | The job is on the `analyze` queue (kept there even if no analysis worker runs) | The analysis worker saved the result |
 
 ## Messages
 
@@ -84,6 +85,7 @@ All messages are JSON, persistent, on durable queues. They carry IDs and storage
 |---|---|---|
 | `media` | API | `job_id`, `original_key`, `source` (`full_video` or `clip`), `start_seconds`, `duration_seconds` |
 | `transcribe` | Media worker | `job_id`, `audio_key` |
+| `analyze` | API | `job_id`, `transcript_key`, `roles` (speaker label → `client` or `therapist`) |
 | `job.events` | Workers | `job_id`, `stage`, `status`, optional `reason`, optional `files` (`clip`, `audio`, `transcript` keys) |
 
 ## Storage layout
@@ -99,3 +101,16 @@ Deepgram (`nova-3`, speaker separation on) returns utterances split at pauses. C
 of the same speaker are merged into one turn: `{id: "t1", speaker: "speaker_0", start, end, text}`.
 Times are seconds from the start of the excerpt; the YouTube moment is `start_seconds + start`.
 `GET /jobs/{id}/transcript` returns the turns as soon as they are stored.
+
+## Transcript-only sessions and roles
+
+`POST /sessions` with `source: "transcript"` carries the turns as JSON (`speaker`, `start`, `end`,
+`text`, times in seconds from the excerpt start) and optionally `roles`. The API checks the turns
+(not empty, end after start, inside the excerpt, in time order), numbers them `t1, t2, ...` and stores
+`transcript.json` in the same format Deepgram jobs produce; media and transcription are skipped.
+With roles the job goes straight to `analysis`, without it waits at `roles` like a Deepgram job.
+
+Role rules: every speaker label in the transcript gets `client` or `therapist`, several labels may
+share a role (fixes a speaker that Deepgram split in two), and both roles must be present.
+Roles travel in the `analyze` message because workers do not read SQLite.
+For a transcript-only session, playback links open YouTube at `start_seconds + turn start`.
