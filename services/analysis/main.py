@@ -1,10 +1,149 @@
+import asyncio
+import json
+import os
 import signal
+from datetime import UTC, datetime
+from pathlib import Path
+
+import httpx
+
+from common import rabbit, storage
+from services.analysis.citations import FEELINGS, MAX_QUESTIONS, check_analysis, format_exchanges
+
+STAGE = "analysis"
+OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+MODEL = os.environ.get("ANALYSIS_MODEL", "openrouter/free")
+PROMPT = (Path(__file__).parent / "prompt.md").read_text()
+
+TURN_IDS = {"type": "array", "items": {"type": "string"}}
+# The shape the model must answer in (OpenRouter structured outputs).
+ANSWER_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["findings", "questions", "enough_evidence", "evidence_note"],
+    "properties": {
+        "findings": {"type": "array", "items": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["topic", "feeling", "detail", "client_turn_ids"],
+            "properties": {
+                "topic": {"type": "string"},
+                "feeling": {"type": "string", "enum": list(FEELINGS)},
+                "detail": {"type": "string"},
+                "client_turn_ids": TURN_IDS,
+            },
+        }},
+        "questions": {"type": "array", "maxItems": MAX_QUESTIONS, "items": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["question", "reason", "client_turn_ids"],
+            "properties": {
+                "question": {"type": "string"},
+                "reason": {"type": "string"},
+                "client_turn_ids": TURN_IDS,
+            },
+        }},
+        "enough_evidence": {"type": "boolean"},
+        "evidence_note": {"type": "string"},
+    },
+}
 
 
-def main() -> None:
-    print("analysis worker started (placeholder)", flush=True)
-    signal.pause()
+async def ask_model(exchanges: str) -> tuple[dict, str]:
+    """Send the exchanges to the LLM; return its parsed answer and the model that answered."""
+    async with httpx.AsyncClient(timeout=180) as http:
+        response = await http.post(
+            OPENROUTER_URL,
+            headers={"Authorization": f"Bearer {os.environ['OPENROUTER_API_KEY']}"},
+            json={
+                "model": MODEL,
+                "messages": [
+                    {"role": "system", "content": PROMPT},
+                    {"role": "user", "content": exchanges},
+                ],
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {"name": "session_analysis", "strict": True, "schema": ANSWER_SCHEMA},
+                },
+                # Only route to models that honour response_format.
+                "provider": {"require_parameters": True},
+                "temperature": 0,
+            },
+        )
+    if response.status_code != 200:
+        raise RuntimeError(f"OpenRouter returned {response.status_code}: {response.text[:300]}")
+    body = response.json()
+    try:
+        answer = json.loads(body["choices"][0]["message"]["content"])
+    except (KeyError, IndexError, TypeError, json.JSONDecodeError):
+        raise RuntimeError("the model did not return the expected JSON answer")
+    if not isinstance(answer, dict):
+        raise RuntimeError("the model did not return the expected JSON answer")
+    # With a router such as openrouter/free, this is the model that actually answered.
+    return answer, body.get("model", MODEL)
+
+
+async def analyse(job: dict) -> dict:
+    s3 = storage.client()
+    turns = json.loads(await asyncio.to_thread(
+        lambda: s3.get_object(Bucket=storage.BUCKET, Key=job["transcript_key"])["Body"].read()
+    ))
+    answer, model = await ask_model(format_exchanges(turns, job["roles"]))
+    result = check_analysis(answer, turns, job["roles"])
+    result["model"] = model
+
+    key = storage.job_key(job["job_id"], "analysis.json")
+    await asyncio.to_thread(
+        s3.put_object, Bucket=storage.BUCKET, Key=key,
+        Body=json.dumps(result).encode(), ContentType="application/json",
+    )
+    # Counts only, never transcript text or model output.
+    print(f"job {job['job_id']}: {model} kept {len(result['findings'])} findings, "
+          f"{len(result['questions'])} questions, rejected {len(result['rejected'])}", flush=True)
+    return {"analysis": key}
+
+
+async def main() -> None:
+    connection = await rabbit.connect()
+    channel = await connection.channel()
+    # Take one message at a time; the next one is delivered after this one is acked.
+    await channel.set_qos(prefetch_count=1)
+    await rabbit.declare_queues(channel)
+
+    async def report(job_id: str, status: str, **extra) -> None:
+        await rabbit.publish(
+            channel, rabbit.EVENTS_QUEUE,
+            {"job_id": job_id, "stage": STAGE, "status": status, **extra},
+        )
+
+    async def on_job(message) -> None:
+        # The ack is sent when this block ends, after the work and the reports.
+        # If the container dies inside it, RabbitMQ redelivers the message.
+        async with message.process():
+            job = json.loads(message.body)
+            job_id = job["job_id"]
+            print(f"job {job_id}: analysis started", flush=True)
+            # The worker's own clock says when the job actually left the queue.
+            await report(job_id, "running", at=datetime.now(UTC).isoformat())
+            try:
+                files = await analyse(job)
+            except Exception as error:
+                print(f"job {job_id}: analysis failed: {error}", flush=True)
+                await report(job_id, "failed", reason=str(error))
+                raise
+            await report(job_id, "finished", files=files)
+
+    queue = await channel.get_queue(rabbit.ANALYZE_QUEUE)
+    await queue.consume(on_job)
+    print(f"analysis worker waiting for jobs (model {MODEL})", flush=True)
+
+    # Python runs as PID 1 in the container, where SIGTERM is ignored unless handled,
+    # so without this `docker compose stop` would wait 10 s and then kill the worker.
+    stop = asyncio.Event()
+    asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stop.set)
+    await stop.wait()
+    await connection.close()
 
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(main())

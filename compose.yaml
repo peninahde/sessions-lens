@@ -109,7 +109,10 @@ services:
       context: .
       dockerfile: services/analysis/Dockerfile
     environment:
+      <<: *s3-env
+      RABBITMQ_URL: *rabbitmq-url
       OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:?set OPENROUTER_API_KEY in .env}
+      ANALYSIS_MODEL: ${ANALYSIS_MODEL:-openrouter/free}
 
 volumes:
   rabbitmq-data:

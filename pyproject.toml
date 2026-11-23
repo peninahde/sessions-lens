@@ -22,7 +22,11 @@ transcription = [
     "boto3>=1.44.9",
     "httpx>=0.28.1",
 ]
-analysis = []
+analysis = [
+    "aio-pika>=10.2",
+    "boto3>=1.44.9",
+    "httpx>=0.28.1",
+]
 dev = [
     "pytest>=9.2.0",
 ]

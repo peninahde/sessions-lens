@@ -86,14 +86,14 @@ All messages are JSON, persistent, on durable queues. They carry IDs and storage
 | `media` | API | `job_id`, `original_key`, `source` (`full_video` or `clip`), `start_seconds`, `duration_seconds` |
 | `transcribe` | Media worker | `job_id`, `audio_key` |
 | `analyze` | API | `job_id`, `transcript_key`, `roles` (speaker label → `client` or `therapist`) |
-| `job.events` | Workers | `job_id`, `stage`, `status`, optional `reason`, optional `files` (`clip`, `audio`, `transcript` keys) |
+| `job.events` | Workers | `job_id`, `stage`, `status`, optional `reason`, optional `files` (`clip`, `audio`, `transcript`, `analysis` keys), optional `at` (worker clock) |
 
 ## Storage layout
 
 Bucket `sessions`, one folder per job: `jobs/{job_id}/original.mp4`, `clip.mp4` (only when cut from a
 full video; a pre-cut clip is used as supplied), `audio.flac` (16 kHz mono, for transcription),
-`deepgram.json` (Deepgram's raw response, kept so turns can be rebuilt without a new paid call) and
-`transcript.json`.
+`deepgram.json` (Deepgram's raw response, kept so turns can be rebuilt without a new paid call),
+`transcript.json` and `analysis.json` (checked findings, questions, rejected items, model used).
 
 ## Transcript turns
 
@@ -114,3 +114,22 @@ Role rules: every speaker label in the transcript gets `client` or `therapist`, 
 share a role (fixes a speaker that Deepgram split in two), and both roles must be present.
 Roles travel in the `analyze` message because workers do not read SQLite.
 For a transcript-only session, playback links open YouTube at `start_seconds + turn start`.
+
+## Analysis and the citation check
+
+The analysis worker formats the transcript as numbered exchanges (`[t4] CLIENT: ...`) and makes one
+call to an LLM through OpenRouter (`ANALYSIS_MODEL`, default `openrouter/free`; the answering model is
+recorded). The prompt is `services/analysis/prompt.md`. A JSON schema (structured output) fixes the
+answer's shape: findings `{topic, feeling, detail, client_turn_ids}` with `feeling` from a fixed list
+(including `mixed` and `unclear`), up to three questions `{question, reason, client_turn_ids}`, and an
+`enough_evidence` flag with a note.
+
+Before anything is saved, the citation check rejects an item that cites no client turn, cites an ID
+missing from this session, or uses a therapist turn as client evidence; the reason is kept and valid
+items from the same answer survive. `tests/test_citations.py` runs the same check on a prepared,
+fictional answer without model calls.
+
+`GET /jobs/{id}/result` builds every quote, speaker, time and YouTube link from the stored transcript
+(the model only supplies turn IDs) and groups mentions by topic in time order, so a change of feeling
+stays visible. `analysis_queued_at` (API) and `analysis_started_at` (worker clock) show how long a job
+waited for the analysis worker.

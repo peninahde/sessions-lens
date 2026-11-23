@@ -11,6 +11,7 @@ from fastapi import FastAPI, HTTPException, Request, UploadFile
 from pydantic import BaseModel, Field, HttpUrl, model_validator
 
 from common import rabbit, storage
+from services.api.results import build_result
 from services.api.transcripts import check_roles, number_turns
 
 DB_PATH = os.environ.get("DB_PATH", "/data/sessions.db")
@@ -32,6 +33,9 @@ CREATE TABLE IF NOT EXISTS jobs (
     audio_key        TEXT,
     transcript_key   TEXT,
     roles            TEXT,           -- JSON map of speaker label to 'client' or 'therapist'
+    analysis_key     TEXT,
+    analysis_queued_at  TEXT,        -- when the job was put on the analyze queue
+    analysis_started_at TEXT,        -- when the analysis worker took it (worker's clock)
     created_at       TEXT NOT NULL,
     updated_at       TEXT NOT NULL
 )
@@ -50,11 +54,12 @@ def now() -> str:
 Role = Literal["client", "therapist"]
 
 
-async def read_transcript(key: str) -> list[dict]:
+async def read_json(key: str):
     body = await asyncio.to_thread(
         lambda: storage.client().get_object(Bucket=storage.BUCKET, Key=key)["Body"].read()
     )
     return json.loads(body)
+
 
 
 async def save_transcript(job_id: str, turns: list[dict]) -> str:
@@ -72,6 +77,9 @@ async def queue_analysis(request: Request, job_id: str, transcript_key: str, rol
     await rabbit.publish(request.app.state.channel, rabbit.ANALYZE_QUEUE, {
         "job_id": job_id, "transcript_key": transcript_key, "roles": roles,
     })
+    request.app.state.db.execute(
+        "UPDATE jobs SET analysis_queued_at = ? WHERE id = ?", (now(), job_id)
+    )
 
 
 @asynccontextmanager
@@ -96,11 +104,16 @@ async def lifespan(app: FastAPI):
             db.execute(
                 """UPDATE jobs SET stage = ?, status = ?, reason = ?, updated_at = ?,
                        clip_key = COALESCE(?, clip_key), audio_key = COALESCE(?, audio_key),
-                       transcript_key = COALESCE(?, transcript_key)
+                       transcript_key = COALESCE(?, transcript_key),
+                       analysis_key = COALESCE(?, analysis_key)
                    WHERE id = ?""",
                 (event["stage"], event["status"], event.get("reason"), now(),
-                 files.get("clip"), files.get("audio"), files.get("transcript"), event["job_id"]),
+                 files.get("clip"), files.get("audio"), files.get("transcript"),
+                 files.get("analysis"), event["job_id"]),
             )
+            if event["stage"] == "analysis" and event["status"] == "running":
+                db.execute("UPDATE jobs SET analysis_started_at = ? WHERE id = ?",
+                           (event.get("at") or now(), event["job_id"]))
 
     events = await channel.get_queue(rabbit.EVENTS_QUEUE)
     await events.consume(on_event)
@@ -209,7 +222,7 @@ async def confirm_roles(job_id: str, roles: dict[str, Role], request: Request) -
             detail=f"roles can only be confirmed while the job waits for them (now {row['stage']}, {row['status']})",
         )
     try:
-        check_roles(roles, await read_transcript(row["transcript_key"]))
+        check_roles(roles, await read_json(row["transcript_key"]))
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error))
 
@@ -290,4 +303,22 @@ async def get_transcript(job_id: str, request: Request) -> dict:
             status_code=409,
             detail=f"transcript not ready yet (stage {row['stage']}, {row['status']})",
         )
-    return {"job_id": job_id, "turns": await read_transcript(row["transcript_key"])}
+    return {"job_id": job_id, "turns": await read_json(row["transcript_key"])}
+
+
+@app.get("/jobs/{job_id}/result")
+async def get_result(job_id: str, request: Request) -> dict:
+    row = request.app.state.db.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="job not found")
+    if row["analysis_key"] is None:
+        detail = f"result not ready yet (stage {row['stage']}, {row['status']})"
+        if row["status"] == "failed":
+            detail = f"the job failed at {row['stage']}: {row['reason']}"
+        raise HTTPException(status_code=409, detail=detail)
+    analysis, turns = await asyncio.gather(read_json(row["analysis_key"]), read_json(row["transcript_key"]))
+    return {
+        "job_id": job_id,
+        "title": row["title"],
+        **build_result(analysis, turns, json.loads(row["roles"]), row["youtube_url"], row["start_seconds"]),
+    }

@@ -1,0 +1,62 @@
+"""Build what the user sees from the checked analysis and the stored transcript.
+
+Quotes, speakers, times and links always come from the transcript, never from the model's
+text: the model only supplies turn IDs. Pure functions, testable without the services.
+"""
+
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+
+def youtube_at(url: str, seconds: float) -> str:
+    """The same YouTube URL, opening at the given second of the original video."""
+    parts = urlsplit(url)
+    query = dict(parse_qsl(parts.query))
+    query["t"] = f"{int(seconds)}s"
+    return urlunsplit(parts._replace(query=urlencode(query)))
+
+
+def evidence(turn_ids: list[str], turns_by_id: dict, roles: dict, youtube_url: str, start_seconds: float) -> list[dict]:
+    return [
+        {
+            "turn_id": turn_id,
+            "speaker": roles[turns_by_id[turn_id]["speaker"]],
+            "start": turns_by_id[turn_id]["start"],
+            "end": turns_by_id[turn_id]["end"],
+            "quote": turns_by_id[turn_id]["text"],
+            # Excerpt time + where the excerpt starts = time in the original video.
+            "youtube_url": youtube_at(youtube_url, start_seconds + turns_by_id[turn_id]["start"]),
+        }
+        for turn_id in turn_ids
+    ]
+
+
+def build_result(analysis: dict, turns: list[dict], roles: dict, youtube_url: str, start_seconds: float) -> dict:
+    """Group findings by topic, each topic's mentions in time order so a change of feeling shows."""
+    turns_by_id = {turn["id"]: turn for turn in turns}
+
+    def cite(item: dict) -> list[dict]:
+        return evidence(item["client_turn_ids"], turns_by_id, roles, youtube_url, start_seconds)
+
+    topics: dict[str, dict] = {}
+    for finding in analysis["findings"]:
+        name = finding["topic"].strip().lower()
+        topics.setdefault(name, {"topic": name, "mentions": []})["mentions"].append({
+            "feeling": finding["feeling"],
+            "detail": finding.get("detail", ""),
+            "evidence": cite(finding),
+        })
+    for topic in topics.values():
+        topic["mentions"].sort(key=lambda mention: mention["evidence"][0]["start"])
+        topic["feelings"] = sorted({mention["feeling"] for mention in topic["mentions"]})
+
+    return {
+        "topics": sorted(topics.values(), key=lambda t: t["mentions"][0]["evidence"][0]["start"]),
+        "questions": [
+            {"question": q["question"], "reason": q.get("reason", ""), "evidence": cite(q)}
+            for q in analysis["questions"]
+        ],
+        "enough_evidence": analysis["enough_evidence"],
+        "evidence_note": analysis.get("evidence_note", ""),
+        "rejected": analysis["rejected"],
+        "model": analysis.get("model"),
+    }

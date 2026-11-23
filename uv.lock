@@ -402,6 +402,11 @@ source = { virtual = "." }
 default-groups = ["analysis", "api", "dev", "media", "transcription"]
 
 [package.dev-dependencies]
+analysis = [
+    { name = "aio-pika" },
+    { name = "boto3" },
+    { name = "httpx" },
+]
 api = [
     { name = "aio-pika" },
     { name = "boto3" },
@@ -425,7 +430,11 @@ transcription = [
 [package.metadata]
 
 [package.metadata.requires-dev]
-analysis = []
+analysis = [
+    { name = "aio-pika", specifier = ">=10.2" },
+    { name = "boto3", specifier = ">=1.44.9" },
+    { name = "httpx", specifier = ">=0.28.1" },
+]
 api = [
     { name = "aio-pika", specifier = ">=10.2" },
     { name = "boto3", specifier = ">=1.44.9" },
