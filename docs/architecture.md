@@ -13,7 +13,7 @@ flowchart LR
             qt[["transcribe"]]
             qa[["analyze"]]
             qe[["job.events"]]
-            qd[["dead.letters<br/>failed 3 times"]]
+            qd[["dead.letters<br/>3 failed attempts"]]
         end
 
         mw["Media worker<br/>FFmpeg"]
@@ -154,3 +154,13 @@ public address (`S3_PUBLIC_ENDPOINT`, 127.0.0.1:8333) because the signature cove
 adds `#t=SECONDS`, so a browser starts playing at that moment of the excerpt. The link appears only in the
 response to the owner and is never logged. Transcript-only sessions have no stored clip (`409`).
 In a result, each quote of a media session carries `stored_clip_link`, a path to request a fresh link.
+
+## Failures, retries and dead letters
+
+- The three work queues (`media`, `transcribe`, `analyze`) are **quorum queues** with a delivery limit, so RabbitMQ itself counts attempts. `job.events` and `dead.letters` stay classic queues.
+- A worker that fails an attempt reports the reason on `job.events` and rejects the message **with requeue**. Before the last attempt the job's status is `waiting` with the reason ("attempt 1 of 3 failed: ..."); on attempt 3 it is `failed`.
+- A crash counts too: if a worker container dies mid-job, RabbitMQ redelivers, and that delivery is counted. A message that always kills its worker cannot loop forever.
+- After 3 deliveries RabbitMQ moves the message to `dead.letters` (dead-letter exchange `""`, routing key `dead.letters`). The Session API consumes that queue and marks the job `failed` ("gave up at media after 3 attempts") if the job isn't already finished. Only the API writes SQLite.
+- The delivery limit counts *re*deliveries, so it is set to 2 to allow 3 attempts in total.
+- Retries are immediate (no backoff) and every error is retried, including ones that can never succeed. Replaying a dead job is not built; the message can be inspected in the RabbitMQ admin page.
+- Changing a queue's type or arguments is not allowed on an existing queue: delete the queue (`rabbitmqctl delete_queue`) with its users stopped, then start the stack.

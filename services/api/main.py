@@ -133,8 +133,26 @@ async def lifespan(app: FastAPI):
                 db.execute("UPDATE jobs SET analysis_started_at = ? WHERE id = ?",
                            (event.get("at") or now(), event["job_id"]))
 
+    async def on_dead_letter(message) -> None:
+        # RabbitMQ moved this message here after MAX_ATTEMPTS failed deliveries. The API is the only
+        # writer of the database, so it records the failure. A worker that failed normally already
+        # reported its reason; one that kept crashing never did, so the reason is filled in here.
+        async with message.process():
+            job_id = json.loads(message.body)["job_id"]
+            deaths = (message.headers or {}).get("x-death") or [{}]
+            stage = rabbit.STAGE_OF_QUEUE.get(deaths[0].get("queue"), "unknown stage")
+            print(f"job {job_id}: gave up at {stage} after {rabbit.MAX_ATTEMPTS} attempts", flush=True)
+            db.execute(
+                """UPDATE jobs SET status = 'failed', updated_at = ?,
+                       reason = COALESCE(reason, ?)
+                   WHERE id = ? AND status != 'finished'""",
+                (now(), f"gave up at {stage} after {rabbit.MAX_ATTEMPTS} attempts", job_id),
+            )
+
     events = await channel.get_queue(rabbit.EVENTS_QUEUE)
     await events.consume(on_event)
+    dead = await channel.get_queue(rabbit.DEAD_QUEUE)
+    await dead.consume(on_dead_letter)
 
     app.state.db = db
     app.state.channel = channel

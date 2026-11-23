@@ -118,8 +118,9 @@ async def main() -> None:
 
     async def on_job(message) -> None:
         # The ack is sent when this block ends, after the work and the reports.
-        # If the container dies inside it, RabbitMQ redelivers the message.
-        async with message.process():
+        # If the container dies inside it, or the work raises, RabbitMQ redelivers the message
+        # (requeue=True); after rabbit.MAX_ATTEMPTS deliveries it moves to dead.letters.
+        async with message.process(requeue=True):
             job = json.loads(message.body)
             job_id = job["job_id"]
             print(f"job {job_id}: analysis started", flush=True)
@@ -129,7 +130,8 @@ async def main() -> None:
                 files = await analyse(job)
             except Exception as error:
                 print(f"job {job_id}: analysis failed: {error}", flush=True)
-                await report(job_id, "failed", reason=str(error))
+                status, reason = rabbit.failure(message, error)
+                await report(job_id, status, reason=reason)
                 raise
             await report(job_id, "finished", files=files)
 
