@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field, HttpUrl, ValidationError, model_validator
 
 from common import rabbit, storage
 from services.api.auth import hash_key, parse_users
-from services.api.results import build_result
+from services.api.results import build_result, search_topics
 from services.api.transcripts import check_roles, number_turns
 
 DB_PATH = os.environ.get("DB_PATH", "/data/sessions.db")
@@ -417,13 +417,8 @@ async def get_transcript(job: Job) -> dict:
     return {"job_id": job["id"], "turns": await read_json(job["transcript_key"])}
 
 
-@router.get("/jobs/{job_id}/result")
-async def get_result(job: Job) -> dict:
-    if job["analysis_key"] is None:
-        detail = f"result not ready yet (stage {job['stage']}, {job['status']})"
-        if job["status"] == "failed":
-            detail = f"the job failed at {job['stage']}: {job['reason']}"
-        raise HTTPException(status_code=409, detail=detail)
+async def finished_result(job: sqlite3.Row) -> dict:
+    """The user-facing result of one finished job (shared by /result and /search)."""
     analysis, turns = await asyncio.gather(read_json(job["analysis_key"]), read_json(job["transcript_key"]))
     # Only sessions with media have a stored clip to play from.
     clip_link_path = None if job["source"] == "transcript" else f"/jobs/{job['id']}/clip-link"
@@ -433,6 +428,37 @@ async def get_result(job: Job) -> dict:
         **build_result(analysis, turns, json.loads(job["roles"]), job["youtube_url"],
                        job["start_seconds"], clip_link_path),
     }
+
+
+@router.get("/search")
+async def search(
+    request: Request, user: User,
+    q: Annotated[str, Query(min_length=1, max_length=100, description="Part of a topic name")],
+    feeling: Annotated[str | None, Query(description="Only mentions with this feeling")] = None,
+) -> dict:
+    """Examples of a topic across the caller's own finished sessions, newest session first."""
+    jobs = request.app.state.db.execute(
+        "SELECT * FROM jobs WHERE owner = ? AND analysis_key IS NOT NULL ORDER BY created_at DESC", (user,)
+    ).fetchall()
+    loaded = await asyncio.gather(*(finished_result(job) for job in jobs), return_exceptions=True)
+    # One session with a missing file must not hide the others; say how many were left out.
+    results = [r for r in loaded if not isinstance(r, Exception)]
+    return {
+        "query": q, "feeling": feeling,
+        "hits": search_topics(q, results, feeling),
+        "sessions_searched": len(results),
+        "sessions_skipped": len(loaded) - len(results),
+    }
+
+
+@router.get("/jobs/{job_id}/result")
+async def get_result(job: Job) -> dict:
+    if job["analysis_key"] is None:
+        detail = f"result not ready yet (stage {job['stage']}, {job['status']})"
+        if job["status"] == "failed":
+            detail = f"the job failed at {job['stage']}: {job['reason']}"
+        raise HTTPException(status_code=409, detail=detail)
+    return await finished_result(job)
 
 
 @router.get("/jobs/{job_id}/clip-link")

@@ -71,3 +71,29 @@ def build_result(
         "rejected": analysis["rejected"],
         "model": analysis.get("model"),
     }
+
+
+def search_topics(query: str, results: list[dict], feeling: str | None = None) -> list[dict]:
+    """Find a topic across sessions. `results` holds one entry per session: the build_result
+    output plus job_id and title. The query matches inside a topic name, ignoring case.
+
+    With `feeling`, only mentions with that feeling are kept; a topic with none left is dropped.
+    Sessions keep the order they came in, so each hit says which session it came from.
+    """
+    needle = query.strip().lower()
+    wanted = feeling.strip().lower() if feeling else None
+    hits = []
+    for result in results:
+        for topic in result["topics"]:
+            if needle not in topic["topic"]:
+                continue
+            mentions = [m for m in topic["mentions"] if wanted is None or m["feeling"] == wanted]
+            if mentions:
+                hits.append({
+                    "job_id": result["job_id"],
+                    "title": result["title"],
+                    "topic": topic["topic"],
+                    "feelings": sorted({m["feeling"] for m in mentions}),
+                    "mentions": mentions,
+                })
+    return hits

@@ -155,6 +155,15 @@ adds `#t=SECONDS`, so a browser starts playing at that moment of the excerpt. Th
 response to the owner and is never logged. Transcript-only sessions have no stored clip (`409`).
 In a result, each quote of a media session carries `stored_clip_link`, a path to request a fresh link.
 
+## Topic search
+
+`GET /search?q=work[&feeling=sad]` finds examples of a topic across the caller's own finished sessions.
+
+- It scans on request: the API loads each of the caller's finished sessions (`analysis.json` plus the transcript from S3), builds the same result as `/jobs/{id}/result`, and filters topics whose name contains the query (case-insensitive). No index, so nothing can go stale when an analysis is re-run.
+- Each hit carries the session title and job ID, the topic, its feelings and the mentions with quote, times, YouTube link and stored-clip link. The optional `feeling` keeps only mentions with that feeling.
+- The query starts from `WHERE owner = caller`, so another user's sessions are never read. One unreadable session is skipped and counted in `sessions_skipped` instead of failing the search.
+- Trade-off: cost grows with the number of sessions (S3 reads per search). If a library got large, the next step would be a topics table filled when analysis finishes.
+
 ## Failures, retries and dead letters
 
 - The three work queues (`media`, `transcribe`, `analyze`) are **quorum queues** with a delivery limit, so RabbitMQ itself counts attempts. `job.events` and `dead.letters` stay classic queues.

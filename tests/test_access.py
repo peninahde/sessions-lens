@@ -112,3 +112,13 @@ def test_a_clip_that_is_not_uploaded_yet_has_no_link(sessions):
     response = call("GET", f"/jobs/{sessions['clip']}/clip-link", KEYS["alice"])
     assert response.status_code == 409
     assert "not ready" in response.json()["detail"]
+
+
+def test_search_needs_a_key_and_never_crosses_users(sessions):
+    assert call("GET", "/search?q=work", None).status_code == 401
+    alice = call("GET", "/search?q=a", KEYS["alice"])
+    bob = call("GET", "/search?q=a", KEYS["bob"])
+    assert alice.status_code == bob.status_code == 200
+    alice_jobs = {s["job_id"] for s in call("GET", "/sessions", KEYS["alice"]).json()["sessions"]}
+    assert {h["job_id"] for h in bob.json()["hits"]} .isdisjoint(alice_jobs)
+    assert call("GET", "/search", KEYS["alice"]).status_code == 422  # q is required

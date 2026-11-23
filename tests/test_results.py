@@ -44,3 +44,22 @@ def test_media_sessions_point_each_quote_at_a_stored_clip_link():
     # Transcript-only sessions have no stored clip, so no such key appears.
     without_clip = build_result(analysis, TURNS, ROLES, "https://youtu.be/abc", 120)
     assert "stored_clip_link" not in without_clip["topics"][0]["mentions"][0]["evidence"][0]
+
+
+def test_search_finds_a_topic_across_sessions_with_titles_and_filters_by_feeling():
+    from services.api.results import search_topics
+
+    def session(job_id, title, topic, feeling):
+        mention = {"feeling": feeling, "detail": "", "evidence": [{"quote": "..."}]}
+        return {"job_id": job_id, "title": title, "topics": [
+            {"topic": topic, "feelings": [feeling], "mentions": [mention]},
+            {"topic": "family", "feelings": ["sad"], "mentions": [{**mention, "feeling": "sad"}]},
+        ]}
+
+    sessions = [session("j1", "Session one", "work stress", "sad"), session("j2", "Session two", "work", "happy")]
+
+    hits = search_topics("  WORK ", sessions)
+    assert [(h["title"], h["topic"]) for h in hits] == [("Session one", "work stress"), ("Session two", "work")]
+
+    assert [h["job_id"] for h in search_topics("work", sessions, feeling="happy")] == ["j2"]
+    assert search_topics("holiday", sessions) == []
