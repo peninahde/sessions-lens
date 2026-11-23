@@ -1,5 +1,8 @@
 name: sessions-lens
 
+# AMQP address of RabbitMQ inside the Compose network ("rabbitmq" is the service name).
+x-rabbitmq-url: &rabbitmq-url amqp://${RABBITMQ_USER:-sessions}:${RABBITMQ_PASSWORD:-sessions-local}@rabbitmq:5672/
+
 x-worker: &worker
   restart: unless-stopped
   depends_on:
@@ -62,6 +65,8 @@ services:
         condition: service_healthy
       seaweedfs:
         condition: service_healthy
+    environment:
+      RABBITMQ_URL: *rabbitmq-url
     ports:
       - "127.0.0.1:8000:8000"
     volumes:
@@ -77,6 +82,8 @@ services:
     build:
       context: .
       dockerfile: services/media/Dockerfile
+    environment:
+      RABBITMQ_URL: *rabbitmq-url
 
   transcription:
     <<: *worker

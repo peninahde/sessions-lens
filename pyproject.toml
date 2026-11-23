@@ -7,10 +7,13 @@ dependencies = []
 
 [dependency-groups]
 api = [
+    "aio-pika>=10.2",
     "fastapi>=0.115",
     "uvicorn>=0.32",
 ]
-media = []
+media = [
+    "aio-pika>=10.2",
+]
 transcription = []
 analysis = []
 
