@@ -155,6 +155,24 @@ adds `#t=SECONDS`, so a browser starts playing at that moment of the excerpt. Th
 response to the owner and is never logged. Transcript-only sessions have no stored clip (`409`).
 In a result, each quote of a media session carries `stored_clip_link`, a path to request a fresh link.
 
+## Caching
+
+The two paid steps are cached, so the same input with the same settings never costs a second call. Each worker checks the cache itself, because it is the only service that knows the settings.
+
+| Cache | Key (SHA-256 of) | Entry | A hit skips |
+|---|---|---|---|
+| `cache/transcripts/<key>.json` | the audio bytes about to be sent, plus the Deepgram options | raw Deepgram response and the turns | the Deepgram call |
+| `cache/analyses/<key>.json` | transcript turns, confirmed roles, prompt text, model name, answer schema | the citation-checked analysis | the model call and the check |
+
+- Entries live in the same S3 bucket and named volume, so they survive `docker compose down`. They are written only after the whole step worked. An unreadable entry counts as a miss and is overwritten; S3 being down fails the attempt, so the retry logic handles it.
+- A resubmission is a new job with its own ID, trace and library entry. Its media stage runs again (FFmpeg is local and free); its transcription stage then hits the cache if the audio is identical.
+- Changing only the roles or the prompt changes the analysis key but not the audio, so the transcript is reused and only the analysis runs again.
+- Each worker adds `cache: hit|miss` to its `finished` event; the API stores it in `jobs.cache` and `GET /jobs/{id}` shows it, e.g. `{"transcription": "hit", "analysis": "miss"}`. Worker logs say `cache hit` or `cache miss, 1 model call` / `1 Deepgram call`.
+- The key uses the configured model name. With a router such as `openrouter/free` the model that answers can differ between calls; a hit returns whichever model answered first (recorded in the result's `model`).
+- Entries are shared by content, not by user: a hit requires the exact same audio or transcript, and results are still read only through the owner-checked job routes. There is no eviction.
+- Two identical jobs running at the same moment can both miss and both pay for a call.
+- The `cache` column was added with a small startup migration (`ALTER TABLE ... ADD COLUMN` if it is missing), so existing databases keep their data.
+
 ## Topic search
 
 `GET /search?q=work[&feeling=sad]` finds examples of a topic across the caller's own finished sessions.

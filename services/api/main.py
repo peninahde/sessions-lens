@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     analysis_key     TEXT,
     analysis_queued_at  TEXT,        -- when the job was put on the analyze queue
     analysis_started_at TEXT,        -- when the analysis worker took it (worker's clock)
+    cache            TEXT,           -- JSON: per stage, whether a paid call was skipped ("hit") or made ("miss")
     created_at       TEXT NOT NULL,
     updated_at       TEXT NOT NULL
 );
@@ -99,6 +100,9 @@ async def lifespan(app: FastAPI):
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA foreign_keys = ON")
     db.executescript(SCHEMA)
+    # Databases made before the cache column existed get it added; new ones already have it.
+    if "cache" not in {row["name"] for row in db.execute("PRAGMA table_info(jobs)")}:
+        db.execute("ALTER TABLE jobs ADD COLUMN cache TEXT")
 
     # The test users come from one setting. Starting again with a changed key replaces the hash.
     for name, key in parse_users(os.environ["API_USERS"]).items():
@@ -129,6 +133,11 @@ async def lifespan(app: FastAPI):
                  files.get("clip"), files.get("audio"), files.get("transcript"),
                  files.get("analysis"), event["job_id"]),
             )
+            if event.get("cache"):
+                db.execute(
+                    "UPDATE jobs SET cache = json_set(COALESCE(cache, '{}'), ?, ?) WHERE id = ?",
+                    (f"$.{event['stage']}", event["cache"], event["job_id"]),
+                )
             if event["stage"] == "analysis" and event["status"] == "running":
                 db.execute("UPDATE jobs SET analysis_started_at = ? WHERE id = ?",
                            (event.get("at") or now(), event["job_id"]))
@@ -404,6 +413,7 @@ async def upload_media(file: UploadFile, request: Request, job: Job) -> dict:
 async def get_job(job: Job) -> dict:
     result = dict(job)
     result["roles"] = json.loads(result["roles"]) if result["roles"] else None
+    result["cache"] = json.loads(result["cache"]) if result["cache"] else None
     return result
 
 

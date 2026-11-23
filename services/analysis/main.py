@@ -7,7 +7,7 @@ from pathlib import Path
 
 import httpx
 
-from common import rabbit, storage
+from common import cache, rabbit, storage
 from services.analysis.citations import FEELINGS, MAX_QUESTIONS, check_analysis, format_exchanges
 
 STAGE = "analysis"
@@ -83,24 +83,39 @@ async def ask_model(exchanges: str) -> tuple[dict, str]:
     return answer, body.get("model", MODEL)
 
 
-async def analyse(job: dict) -> dict:
+async def analyse(job: dict) -> tuple[dict, str]:
+    """Get the checked analysis, from the cache or from the model, and store it under the job.
+
+    Returns the storage location and "hit" or "miss".
+    """
     s3 = storage.client()
     turns = json.loads(await asyncio.to_thread(
         lambda: s3.get_object(Bucket=storage.BUCKET, Key=job["transcript_key"])["Body"].read()
     ))
-    answer, model = await ask_model(format_exchanges(turns, job["roles"]))
-    result = check_analysis(answer, turns, job["roles"])
-    result["model"] = model
 
-    key = storage.job_key(job["job_id"], "analysis.json")
+    # Everything that shapes the answer is in the key: change the roles, the prompt, the model or
+    # the answer format and it is a miss (the transcript is reused anyway); nothing else is.
+    key = cache.cache_key(turns, job["roles"], PROMPT, MODEL, ANSWER_SCHEMA)
+    result = await asyncio.to_thread(cache.lookup, s3, "analyses", key)
+    status = "hit" if result else "miss"
+
+    if result is None:
+        answer, model = await ask_model(format_exchanges(turns, job["roles"]))
+        result = check_analysis(answer, turns, job["roles"])
+        result["model"] = model
+        # The stored entry is already citation-checked, so a hit needs no new model call or check.
+        await asyncio.to_thread(cache.store, s3, "analyses", key, result)
+
+    out_key = storage.job_key(job["job_id"], "analysis.json")
     await asyncio.to_thread(
-        s3.put_object, Bucket=storage.BUCKET, Key=key,
+        s3.put_object, Bucket=storage.BUCKET, Key=out_key,
         Body=json.dumps(result).encode(), ContentType="application/json",
     )
     # Counts only, never transcript text or model output.
-    print(f"job {job['job_id']}: {model} kept {len(result['findings'])} findings, "
+    print(f"job {job['job_id']}: cache {status}{'' if status == 'hit' else ', 1 model call'}, "
+          f"{result['model']} kept {len(result['findings'])} findings, "
           f"{len(result['questions'])} questions, rejected {len(result['rejected'])}", flush=True)
-    return {"analysis": key}
+    return {"analysis": out_key}, status
 
 
 async def main() -> None:
@@ -127,13 +142,13 @@ async def main() -> None:
             # The worker's own clock says when the job actually left the queue.
             await report(job_id, "running", at=datetime.now(UTC).isoformat())
             try:
-                files = await analyse(job)
+                files, cache_status = await analyse(job)
             except Exception as error:
                 print(f"job {job_id}: analysis failed: {error}", flush=True)
                 status, reason = rabbit.failure(message, error)
                 await report(job_id, status, reason=reason)
                 raise
-            await report(job_id, "finished", files=files)
+            await report(job_id, "finished", files=files, cache=cache_status)
 
     queue = await channel.get_queue(rabbit.ANALYZE_QUEUE)
     await queue.consume(on_job)

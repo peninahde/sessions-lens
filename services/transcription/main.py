@@ -1,11 +1,12 @@
 import asyncio
+import hashlib
 import json
 import os
 import signal
 
 import httpx
 
-from common import rabbit, storage
+from common import cache, rabbit, storage
 from services.transcription.turns import build_turns
 
 STAGE = "transcription"
@@ -18,31 +19,41 @@ DEEPGRAM_OPTIONS = {
 }
 
 
-async def transcribe(job: dict) -> dict:
-    """Send the job's audio to Deepgram, store the raw response and the turns.
+async def transcribe(job: dict) -> tuple[dict, str]:
+    """Get the job's turns, from the cache or from Deepgram, and store them under the job.
 
-    Returns the storage location of the transcript.
+    Returns the storage location of the transcript and "hit" or "miss".
     """
     s3 = storage.client()
     audio = await asyncio.to_thread(
         lambda: s3.get_object(Bucket=storage.BUCKET, Key=job["audio_key"])["Body"].read()
     )
 
-    async with httpx.AsyncClient(timeout=300) as http:
-        response = await http.post(
-            DEEPGRAM_URL,
-            params=DEEPGRAM_OPTIONS,
-            headers={"Authorization": f"Token {os.environ['DEEPGRAM_API_KEY']}", "Content-Type": "audio/flac"},
-            content=audio,
-        )
-    if response.status_code != 200:
-        # Deepgram's error body explains the problem and does not echo the key.
-        raise RuntimeError(f"Deepgram returned {response.status_code}: {response.text[:300]}")
-    deepgram = response.json()
+    # Same audio and same Deepgram settings: the answer is the same, so do not pay again.
+    key = cache.cache_key(hashlib.sha256(audio).hexdigest(), DEEPGRAM_OPTIONS)
+    cached = await asyncio.to_thread(cache.lookup, s3, "transcripts", key)
+    status = "hit" if cached else "miss"
 
-    turns = build_turns(deepgram)
-    if not turns:
-        raise RuntimeError("Deepgram found no speech in the audio")
+    if cached:
+        deepgram, turns = cached["deepgram"], cached["turns"]
+    else:
+        async with httpx.AsyncClient(timeout=300) as http:
+            response = await http.post(
+                DEEPGRAM_URL,
+                params=DEEPGRAM_OPTIONS,
+                headers={"Authorization": f"Token {os.environ['DEEPGRAM_API_KEY']}", "Content-Type": "audio/flac"},
+                content=audio,
+            )
+        if response.status_code != 200:
+            # Deepgram's error body explains the problem and does not echo the key.
+            raise RuntimeError(f"Deepgram returned {response.status_code}: {response.text[:300]}")
+        deepgram = response.json()
+
+        turns = build_turns(deepgram)
+        if not turns:
+            raise RuntimeError("Deepgram found no speech in the audio")
+        # Saved only after the whole step worked, so a crash never leaves a half entry.
+        await asyncio.to_thread(cache.store, s3, "transcripts", key, {"deepgram": deepgram, "turns": turns})
 
     def save(name: str, data) -> str:
         key = storage.job_key(job["job_id"], name)
@@ -53,8 +64,10 @@ async def transcribe(job: dict) -> dict:
     # The raw response is kept so turns can be rebuilt (or profiled) without a new paid call.
     await asyncio.to_thread(save, "deepgram.json", deepgram)
     transcript_key = await asyncio.to_thread(save, "transcript.json", turns)
-    print(f"job {job['job_id']}: {len(turns)} turns", flush=True)  # counts only, never transcript text
-    return {"transcript": transcript_key}
+    # Counts only, never transcript text.
+    print(f"job {job['job_id']}: {len(turns)} turns, cache {status}"
+          f"{'' if cached else ', 1 Deepgram call'}", flush=True)
+    return {"transcript": transcript_key}, status
 
 
 async def main() -> None:
@@ -80,13 +93,13 @@ async def main() -> None:
             print(f"job {job_id}: transcription started", flush=True)
             await report(job_id, STAGE, "running")
             try:
-                files = await transcribe(job)
+                files, cache_status = await transcribe(job)
             except Exception as error:
                 print(f"job {job_id}: transcription failed: {error}", flush=True)
                 status, reason = rabbit.failure(message, error)
                 await report(job_id, STAGE, status, reason=reason)
                 raise
-            await report(job_id, STAGE, "finished", files=files)
+            await report(job_id, STAGE, "finished", files=files, cache=cache_status)
             # The job now waits for the owner to confirm who is the client and the therapist.
             await report(job_id, "roles", "waiting")
             print(f"job {job_id}: transcription finished", flush=True)
