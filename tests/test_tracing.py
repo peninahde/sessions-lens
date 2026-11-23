@@ -78,3 +78,10 @@ def test_a_failure_is_recorded_by_class_only_never_by_message(spans):
     assert span.status.description == "RuntimeError"
     assert span.events == ()
     assert "private" not in str(span.attributes)
+
+
+def test_the_first_span_can_carry_the_http_request_attributes_new_relic_names_traces_by(spans):
+    route = {"http.request.method": "POST", "http.route": "/sessions"}
+    with tracing.root_span("job.submit", "job-1", **route):
+        pass
+    assert by_name(spans)["job.submit"].attributes["http.route"] == "/sessions"

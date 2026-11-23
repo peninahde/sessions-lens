@@ -11,8 +11,15 @@ if the client talks about the same topic twice with different feelings, give two
 change stays visible.
 
 - `topic`: a short, plain noun phrase, the same wording for the same topic (for example "work").
-- `feeling`: the client's feeling, from the allowed list. Use "mixed" when the client expresses
-  opposing feelings at once, and "unclear" when you cannot tell. Do not guess.
+- `feeling`: the client's feeling, from the allowed list. Clients often show a feeling without
+  naming it: "what's the point of getting up" is hopelessness (sad), "I don't want to bring them
+  down" is guilt, "it's easier to hide it" is shame or loneliness. Choose the closest specific
+  feeling from the list whenever the client's words, or the way they say them, point to one. Use
+  "mixed" when the client expresses opposing feelings at once. Use "unclear" only when the client
+  states a fact or situation and gives no sign of how they feel about it. Do not invent a feeling
+  the words do not support, but do not use "unclear" just because the feeling is not stated.
+  Before you answer, check that `feeling` agrees with your own `detail`: if the detail describes
+  pointlessness or guilt, the feeling cannot be "hopeful" or "happy".
 - `detail`: one short sentence on what the client said or felt, in your own words.
 - `client_turn_ids`: the IDs of the CLIENT turns that show this feeling. Never cite a THERAPIST
   turn. The therapist's words are not evidence of the client's feeling: if the therapist asks

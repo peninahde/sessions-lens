@@ -187,6 +187,11 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="sessions-lens Session API", lifespan=lifespan)
 
+# New Relic names a trace after the HTTP request that started it; without these attributes it shows
+# "unknown". They describe the request each span really sits in.
+HTTP_POST_SESSIONS = {"http.request.method": "POST", "http.route": "/sessions"}
+HTTP_POST_ROLES = {"http.request.method": "POST", "http.route": "/jobs/{job_id}/roles"}
+
 # Everything except /health needs a valid key. Putting the check on the router means a new route
 # cannot forget it. The dependencies below are `async` on purpose: a plain `def` dependency would
 # run in a worker thread, and the one SQLite connection must stay on the event loop thread.
@@ -293,7 +298,7 @@ async def create_job(session: SessionIn, request: Request, user: str) -> dict:
     """Create one job inside its own first trace, and remember that trace on the job row so later
     requests (the upload, the roles confirmation) can join or link to it."""
     job_id = str(uuid.uuid4())
-    with tracing.root_span("job.submit", job_id, source=session.source):
+    with tracing.root_span("job.submit", job_id, source=session.source, **HTTP_POST_SESSIONS):
         created = await _create_job(session, job_id, request, user)
         request.app.state.db.execute(
             "UPDATE jobs SET trace_parent = ? WHERE id = ?", (tracing.traceparent_now(), job_id)
@@ -387,7 +392,7 @@ async def confirm_roles(roles: dict[str, Role], request: Request, job: Job) -> d
     if not claimed:
         raise HTTPException(status_code=409, detail="roles were already confirmed")
     # A new request, long after the transcript: a new trace linked to the job's first one.
-    with tracing.linked_span("roles.confirm", job["trace_parent"], job_id):
+    with tracing.linked_span("roles.confirm", job["trace_parent"], job_id, **HTTP_POST_ROLES):
         await queue_analysis(request, job_id, job["transcript_key"], roles)
     return {"job_id": job_id, "stage": "analysis", "status": "waiting"}
 
