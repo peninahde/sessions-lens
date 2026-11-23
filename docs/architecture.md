@@ -54,7 +54,9 @@ flowchart LR
 
 ## One job, start to finish
 
-1. `POST /sessions`: the API returns a job ID and says which file to attach.
+1. `POST /sessions` with `{"sessions": [...]}` (1 to 20 items): each valid item gets its own job ID at
+   once and media items say which file to attach; an invalid item gets an error with its index and title,
+   and the valid items are still processed. `GET /sessions` lists the library, newest first.
 2. `PUT /jobs/{id}/media`: the original goes to SeaweedFS, and a message goes to `media`.
 3. The media worker cuts the excerpt and extracts the audio, saves both, and sends a message to `transcribe`.
 4. The transcription worker sends the audio to Deepgram and saves the turns. The job waits for roles.

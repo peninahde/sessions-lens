@@ -13,3 +13,25 @@ sessions share a topic, so their findings can be compared.
 
 The full videos (`therapy_depression.mp4`, `therapy_depression_2.mp4`, `therapy_anxiety.mp4`)
 are also in `samples/`, to test extracting an excerpt from a full video.
+
+## Submitting sessions
+
+`POST /sessions` always takes a list. Two media excerpts from the same video are two items.
+
+```json
+{"sessions": [
+  {"title": "Depression 1", "youtube_url": "https://www.youtube.com/watch?v=8aDFvvjC6XM",
+   "start_seconds": 704, "duration_seconds": 339, "source": "full_video"},
+  {"title": "Social anxiety", "youtube_url": "https://www.youtube.com/watch?v=4wT-sJ6gQ8o",
+   "start_seconds": 0, "duration_seconds": 217, "source": "clip"}
+]}
+```
+
+Each media item's response says what to attach. Upload a local file to it:
+
+```bash
+curl -X PUT http://127.0.0.1:8000/jobs/<job_id>/media -F "file=@samples/therapy_anxiety_00.00-3.37mp4.mp4;type=video/mp4"
+```
+
+A transcript-only session uses `"source": "transcript"` with `turns` (`speaker`, `start`, `end`, `text`,
+seconds from the excerpt start) and optional `roles` (`{"A": "client", "B": "therapist"}`).

@@ -8,7 +8,8 @@ from datetime import UTC, datetime
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Request, UploadFile
-from pydantic import BaseModel, Field, HttpUrl, model_validator
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field, HttpUrl, ValidationError, model_validator
 
 from common import rabbit, storage
 from services.api.results import build_result
@@ -16,6 +17,7 @@ from services.api.transcripts import check_roles, number_turns
 
 DB_PATH = os.environ.get("DB_PATH", "/data/sessions.db")
 MAX_UPLOAD_BYTES = 1024**3  # 1 GiB; the full sample videos are under 100 MB
+MAX_BATCH = 20  # sessions per POST /sessions
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
@@ -159,8 +161,42 @@ async def health() -> dict:
     return {"status": "ok"}
 
 
-@app.post("/sessions", status_code=202)
-async def submit_session(session: SessionIn, request: Request) -> dict:
+class BatchIn(BaseModel):
+    # Items stay plain dicts here so one bad item does not reject the whole batch;
+    # each one is validated on its own below.
+    sessions: list[dict] = Field(min_length=1, max_length=MAX_BATCH)
+
+
+def validation_message(error: ValidationError) -> str:
+    return "; ".join(
+        f"{'.'.join(str(part) for part in e['loc']) or 'session'}: {e['msg']}" for e in error.errors()
+    )
+
+
+@app.post("/sessions")
+async def submit_sessions(batch: BatchIn, request: Request) -> JSONResponse:
+    """Submit one or more titled sessions. Every valid item gets its own job ID right away;
+    an invalid item gets an error with its position, and the valid ones are still processed."""
+    results = []
+    for index, item in enumerate(batch.sessions):
+        title = item.get("title")
+        try:
+            session = SessionIn.model_validate(item)
+            created = await create_job(session, request)
+        except ValidationError as error:
+            results.append({"index": index, "title": title, "error": validation_message(error)})
+        except ValueError as error:
+            results.append({"index": index, "title": title, "error": str(error)})
+        else:
+            results.append({"index": index, "title": session.title, **created})
+    accepted = sum("job_id" in result for result in results)
+    return JSONResponse(
+        status_code=202 if accepted else 422,
+        content={"accepted": accepted, "rejected": len(results) - accepted, "sessions": results},
+    )
+
+
+async def create_job(session: SessionIn, request: Request) -> dict:
     job_id = str(uuid.uuid4())
     timestamp = now()
     if session.source == "transcript":
@@ -174,6 +210,8 @@ async def submit_session(session: SessionIn, request: Request) -> dict:
     )
     return {
         "job_id": job_id,
+        "stage": "upload",
+        "status": "waiting",
         "attach": ATTACH_HINT[session.source],
         "upload_to": f"PUT /jobs/{job_id}/media (multipart form field 'file')",
     }
@@ -183,13 +221,11 @@ async def submit_transcript(session: SessionIn, job_id: str, timestamp: str, req
     """A session given as timestamped turns skips media and transcription.
 
     With roles it goes straight to analysis; without, it waits for roles like a Deepgram job.
+    Raises ValueError for turns or roles that do not pass the checks.
     """
-    try:
-        turns = number_turns([t.model_dump() for t in session.turns], session.duration_seconds)
-        if session.roles:
-            check_roles(session.roles, turns)
-    except ValueError as error:
-        raise HTTPException(status_code=422, detail=str(error))
+    turns = number_turns([t.model_dump() for t in session.turns], session.duration_seconds)
+    if session.roles:
+        check_roles(session.roles, turns)
 
     transcript_key = await save_transcript(job_id, turns)
     stage = "analysis" if session.roles else "roles"
@@ -204,6 +240,17 @@ async def submit_transcript(session: SessionIn, job_id: str, timestamp: str, req
     if session.roles:
         await queue_analysis(request, job_id, transcript_key, session.roles)
     return {"job_id": job_id, "turns": len(turns), "stage": stage, "status": "waiting"}
+
+
+@app.get("/sessions")
+async def list_sessions(request: Request) -> dict:
+    """The session library, newest first. ponytail: lists every job until users exist,
+    then only the caller's own; no pagination until there are enough sessions to need it."""
+    rows = request.app.state.db.execute(
+        "SELECT id, title, source, stage, status, reason, created_at, updated_at "
+        "FROM jobs ORDER BY created_at DESC"
+    ).fetchall()
+    return {"sessions": [{"job_id": row["id"], **{k: row[k] for k in row.keys() if k != "id"}} for row in rows]}
 
 
 @app.post("/jobs/{job_id}/roles", status_code=202)
