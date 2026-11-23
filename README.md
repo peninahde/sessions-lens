@@ -36,6 +36,14 @@ curl -X PUT http://127.0.0.1:8000/jobs/<job_id>/media -F "file=@samples/therapy_
 A transcript-only session uses `"source": "transcript"` with `turns` (`speaker`, `start`, `end`, `text`,
 seconds from the excerpt start) and optional `roles` (`{"A": "client", "B": "therapist"}`).
 
+## Requestly collection
+
+`docs/requestly/` holds the requests in demo order. In Requestly: API Client, Import, choose both files
+(`sessions-lens.postman_collection.json` and `sessions-lens.postman_environment.json`), then select the
+"sessions-lens local" environment. It sets `base_url`, `alice_key`, `bob_key` and `job_id`; change `job_id`
+to a job from your own library (`GET /sessions`). The media upload needs the excerpt file picked from
+`samples/` in its file field.
+
 ## Test users
 
 Requests need an `X-API-Key` header. The local defaults (set `API_USERS` in `.env` to change them):
