@@ -38,7 +38,11 @@ def lookup(s3, kind: str, key: str):
 
 
 def store(s3, kind: str, key: str, data) -> None:
+    store_bytes(s3, kind, key, json.dumps(data).encode())
+
+
+def store_bytes(s3, kind: str, key: str, body: bytes) -> None:
+    """Store an entry that is already JSON text, so a caller that has the bytes does not encode twice."""
     s3.put_object(
-        Bucket=storage.BUCKET, Key=_object_key(kind, key),
-        Body=json.dumps(data).encode(), ContentType="application/json",
+        Bucket=storage.BUCKET, Key=_object_key(kind, key), Body=body, ContentType="application/json",
     )

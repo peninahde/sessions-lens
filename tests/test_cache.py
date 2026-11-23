@@ -56,3 +56,11 @@ def test_a_damaged_entry_counts_as_a_miss():
     s3 = FakeS3()
     s3.objects["cache/analyses/abc.json"] = b"{not json"
     assert cache.lookup(s3, "analyses", "abc") is None
+
+
+def test_store_bytes_writes_exactly_what_store_writes():
+    entry = {"findings": [], "note": "café"}
+    a, b = FakeS3(), FakeS3()
+    cache.store(a, "analyses", "abc", entry)
+    cache.store_bytes(b, "analyses", "abc", json.dumps(entry).encode())
+    assert a.objects == b.objects

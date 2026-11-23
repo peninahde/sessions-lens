@@ -7,6 +7,7 @@ import signal
 import httpx
 
 from common import cache, rabbit, storage, tracing
+from services.transcription.outputs import serialize
 from services.transcription.turns import build_turns
 
 STAGE = "transcription"
@@ -36,6 +37,7 @@ async def transcribe(job: dict) -> tuple[dict, str]:
 
     if cached:
         deepgram, turns = cached["deepgram"], cached["turns"]
+        outputs = serialize(deepgram, turns)
     else:
         async with httpx.AsyncClient(timeout=300) as http:
             response = await http.post(
@@ -52,18 +54,18 @@ async def transcribe(job: dict) -> tuple[dict, str]:
         turns = build_turns(deepgram)
         if not turns:
             raise RuntimeError("Deepgram found no speech in the audio")
+        outputs = serialize(deepgram, turns)
         # Saved only after the whole step worked, so a crash never leaves a half entry.
-        await asyncio.to_thread(cache.store, s3, "transcripts", key, {"deepgram": deepgram, "turns": turns})
+        await asyncio.to_thread(cache.store_bytes, s3, "transcripts", key, outputs.cache_entry)
 
-    def save(name: str, data) -> str:
+    def save(name: str, body: bytes) -> str:
         key = storage.job_key(job["job_id"], name)
-        s3.put_object(Bucket=storage.BUCKET, Key=key, Body=json.dumps(data).encode(),
-                      ContentType="application/json")
+        s3.put_object(Bucket=storage.BUCKET, Key=key, Body=body, ContentType="application/json")
         return key
 
     # The raw response is kept so turns can be rebuilt (or profiled) without a new paid call.
-    await asyncio.to_thread(save, "deepgram.json", deepgram)
-    transcript_key = await asyncio.to_thread(save, "transcript.json", turns)
+    await asyncio.to_thread(save, "deepgram.json", outputs.deepgram)
+    transcript_key = await asyncio.to_thread(save, "transcript.json", outputs.transcript)
     # Counts only, never transcript text.
     print(f"job {job['job_id']}: {len(turns)} turns, cache {status}"
           f"{'' if cached else ', 1 Deepgram call'}", flush=True)
