@@ -99,6 +99,8 @@ services:
       context: .
       dockerfile: services/transcription/Dockerfile
     environment:
+      <<: *s3-env
+      RABBITMQ_URL: *rabbitmq-url
       DEEPGRAM_API_KEY: ${DEEPGRAM_API_KEY:?set DEEPGRAM_API_KEY in .env}
 
   analysis:

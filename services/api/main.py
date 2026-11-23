@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     original_key     TEXT,           -- storage locations in the S3 bucket
     clip_key         TEXT,
     audio_key        TEXT,
+    transcript_key   TEXT,
     created_at       TEXT NOT NULL,
     updated_at       TEXT NOT NULL
 )
@@ -65,10 +66,11 @@ async def lifespan(app: FastAPI):
             files = event.get("files", {})
             db.execute(
                 """UPDATE jobs SET stage = ?, status = ?, reason = ?, updated_at = ?,
-                       clip_key = COALESCE(?, clip_key), audio_key = COALESCE(?, audio_key)
+                       clip_key = COALESCE(?, clip_key), audio_key = COALESCE(?, audio_key),
+                       transcript_key = COALESCE(?, transcript_key)
                    WHERE id = ?""",
                 (event["stage"], event["status"], event.get("reason"), now(),
-                 files.get("clip"), files.get("audio"), event["job_id"]),
+                 files.get("clip"), files.get("audio"), files.get("transcript"), event["job_id"]),
             )
 
     events = await channel.get_queue(rabbit.EVENTS_QUEUE)
@@ -164,3 +166,21 @@ async def get_job(job_id: str, request: Request) -> dict:
     if row is None:
         raise HTTPException(status_code=404, detail="job not found")
     return dict(row)
+
+
+@app.get("/jobs/{job_id}/transcript")
+async def get_transcript(job_id: str, request: Request) -> dict:
+    row = request.app.state.db.execute(
+        "SELECT stage, status, transcript_key FROM jobs WHERE id = ?", (job_id,)
+    ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="job not found")
+    if row["transcript_key"] is None:
+        raise HTTPException(
+            status_code=409,
+            detail=f"transcript not ready yet (stage {row['stage']}, {row['status']})",
+        )
+    body = await asyncio.to_thread(
+        lambda: storage.client().get_object(Bucket=storage.BUCKET, Key=row["transcript_key"])["Body"].read()
+    )
+    return {"job_id": job_id, "turns": json.loads(body)}

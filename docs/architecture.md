@@ -74,6 +74,7 @@ A job has one current stage and a status (`waiting`, `running`, `finished`, `fai
 | `upload` | The API told the user which file to attach | `PUT /jobs/{id}/media` stores the original in S3 |
 | `media` | The job is on the `media` queue | The media worker saved the clip and audio |
 | `transcription` | The job is on the `transcribe` queue | The transcription worker saved the turns |
+| `roles` | The transcript is readable; the owner must confirm who is client and therapist | The owner confirms the roles (next slice) |
 
 ## Messages
 
@@ -83,9 +84,18 @@ All messages are JSON, persistent, on durable queues. They carry IDs and storage
 |---|---|---|
 | `media` | API | `job_id`, `original_key`, `source` (`full_video` or `clip`), `start_seconds`, `duration_seconds` |
 | `transcribe` | Media worker | `job_id`, `audio_key` |
-| `job.events` | Workers | `job_id`, `stage`, `status`, optional `reason`, optional `files` (`clip`, `audio` keys) |
+| `job.events` | Workers | `job_id`, `stage`, `status`, optional `reason`, optional `files` (`clip`, `audio`, `transcript` keys) |
 
 ## Storage layout
 
 Bucket `sessions`, one folder per job: `jobs/{job_id}/original.mp4`, `clip.mp4` (only when cut from a
-full video; a pre-cut clip is used as supplied), `audio.flac` (16 kHz mono, for transcription).
+full video; a pre-cut clip is used as supplied), `audio.flac` (16 kHz mono, for transcription),
+`deepgram.json` (Deepgram's raw response, kept so turns can be rebuilt without a new paid call) and
+`transcript.json`.
+
+## Transcript turns
+
+Deepgram (`nova-3`, speaker separation on) returns utterances split at pauses. Consecutive utterances
+of the same speaker are merged into one turn: `{id: "t1", speaker: "speaker_0", start, end, text}`.
+Times are seconds from the start of the excerpt; the YouTube moment is `start_seconds + start`.
+`GET /jobs/{id}/transcript` returns the turns as soon as they are stored.

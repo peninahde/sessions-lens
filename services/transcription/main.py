@@ -1,10 +1,105 @@
+import asyncio
+import json
+import os
 import signal
 
+import httpx
 
-def main() -> None:
-    print("transcription worker started (placeholder)", flush=True)
-    signal.pause()
+from common import rabbit, storage
+from services.transcription.turns import build_turns
+
+STAGE = "transcription"
+DEEPGRAM_URL = "https://api.deepgram.com/v1/listen"
+DEEPGRAM_OPTIONS = {
+    "model": "nova-3",
+    "diarize": "true",       # label who speaks (speaker 0, 1, ...)
+    "utterances": "true",    # split the text into timed utterances per speaker
+    "smart_format": "true",  # punctuation and capitals
+}
+
+
+async def transcribe(job: dict) -> dict:
+    """Send the job's audio to Deepgram, store the raw response and the turns.
+
+    Returns the storage location of the transcript.
+    """
+    s3 = storage.client()
+    audio = await asyncio.to_thread(
+        lambda: s3.get_object(Bucket=storage.BUCKET, Key=job["audio_key"])["Body"].read()
+    )
+
+    async with httpx.AsyncClient(timeout=300) as http:
+        response = await http.post(
+            DEEPGRAM_URL,
+            params=DEEPGRAM_OPTIONS,
+            headers={"Authorization": f"Token {os.environ['DEEPGRAM_API_KEY']}", "Content-Type": "audio/flac"},
+            content=audio,
+        )
+    if response.status_code != 200:
+        # Deepgram's error body explains the problem and does not echo the key.
+        raise RuntimeError(f"Deepgram returned {response.status_code}: {response.text[:300]}")
+    deepgram = response.json()
+
+    turns = build_turns(deepgram)
+    if not turns:
+        raise RuntimeError("Deepgram found no speech in the audio")
+
+    def save(name: str, data) -> str:
+        key = storage.job_key(job["job_id"], name)
+        s3.put_object(Bucket=storage.BUCKET, Key=key, Body=json.dumps(data).encode(),
+                      ContentType="application/json")
+        return key
+
+    # The raw response is kept so turns can be rebuilt (or profiled) without a new paid call.
+    await asyncio.to_thread(save, "deepgram.json", deepgram)
+    transcript_key = await asyncio.to_thread(save, "transcript.json", turns)
+    print(f"job {job['job_id']}: {len(turns)} turns", flush=True)  # counts only, never transcript text
+    return {"transcript": transcript_key}
+
+
+async def main() -> None:
+    connection = await rabbit.connect()
+    channel = await connection.channel()
+    # Take one message at a time; the next one is delivered after this one is acked.
+    await channel.set_qos(prefetch_count=1)
+    await rabbit.declare_queues(channel)
+
+    async def report(job_id: str, stage: str, status: str, **extra) -> None:
+        await rabbit.publish(
+            channel, rabbit.EVENTS_QUEUE,
+            {"job_id": job_id, "stage": stage, "status": status, **extra},
+        )
+
+    async def on_job(message) -> None:
+        # The ack is sent when this block ends, after the work and the reports.
+        # If the container dies inside it, RabbitMQ redelivers the message.
+        async with message.process():
+            job = json.loads(message.body)
+            job_id = job["job_id"]
+            print(f"job {job_id}: transcription started", flush=True)
+            await report(job_id, STAGE, "running")
+            try:
+                files = await transcribe(job)
+            except Exception as error:
+                print(f"job {job_id}: transcription failed: {error}", flush=True)
+                await report(job_id, STAGE, "failed", reason=str(error))
+                raise
+            await report(job_id, STAGE, "finished", files=files)
+            # The job now waits for the owner to confirm who is the client and the therapist.
+            await report(job_id, "roles", "waiting")
+            print(f"job {job_id}: transcription finished", flush=True)
+
+    queue = await channel.get_queue(rabbit.TRANSCRIBE_QUEUE)
+    await queue.consume(on_job)
+    print("transcription worker waiting for jobs", flush=True)
+
+    # Python runs as PID 1 in the container, where SIGTERM is ignored unless handled,
+    # so without this `docker compose stop` would wait 10 s and then kill the worker.
+    stop = asyncio.Event()
+    asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stop.set)
+    await stop.wait()
+    await connection.close()
 
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(main())
