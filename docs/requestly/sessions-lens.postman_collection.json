@@ -30,6 +30,41 @@
       "name": "2. Submit and run a session (alice)",
       "item": [
         {
+          "name": "Submit the third excerpt (Social anxiety)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-API-Key",
+                "value": "{{alice_key}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/sessions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "sessions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"sessions\": [\n    {\n      \"title\": \"Social anxiety\",\n      \"youtube_url\": \"https://www.youtube.com/watch?v=4wT-sJ6gQ8o\",\n      \"start_seconds\": 0,\n      \"duration_seconds\": 217,\n      \"source\": \"clip\"\n    }\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "description": "Copy the job_id from the response into the environment variable job_id. Then attach the anxiety file in the upload request."
+          }
+        },
+        {
           "name": "Submit two clip sessions",
           "request": {
             "method": "POST",
@@ -95,7 +130,7 @@
                 }
               ]
             },
-            "description": "Pick the excerpt file from samples/ in the file field. Triggers media, then transcription."
+            "description": "In Body, pick the file for the session you just submitted: samples/therapy_anxiety_00.00-3.37mp4.mp4 for the third excerpt. Triggers media, then transcription."
           }
         },
         {
@@ -213,6 +248,41 @@
                 }
               }
             }
+          }
+        },
+        {
+          "name": "Submit the same excerpt again (cache demo)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-API-Key",
+                "value": "{{alice_key}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/sessions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "sessions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"sessions\": [\n    {\n      \"title\": \"Social anxiety\",\n      \"youtube_url\": \"https://www.youtube.com/watch?v=4wT-sJ6gQ8o\",\n      \"start_seconds\": 0,\n      \"duration_seconds\": 217,\n      \"source\": \"clip\"\n    }\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "description": "Same excerpt and settings again: gives a new job ID. Set job_id to it, upload the same file, confirm the same roles, then read Job status: cache shows transcription and analysis hits."
           }
         }
       ]
@@ -380,7 +450,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"verdict\": \"disagree\",\n  \"note\": \"more hopeless than hopeful\"\n}",
+              "raw": "{\n  \"verdict\": \"disagree\",\n  \"note\": \"I read this differently, see my reading\"\n}",
               "options": {
                 "raw": {
                   "language": "json"
@@ -517,6 +587,35 @@
               "path": [
                 "jobs",
                 "{{job_id}}"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Bob requests a clip link: 403",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-API-Key",
+                "value": "{{bob_key}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/jobs/{{job_id}}/clip-link?at=53",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "jobs",
+                "{{job_id}}",
+                "clip-link"
+              ],
+              "query": [
+                {
+                  "key": "at",
+                  "value": "53"
+                }
               ]
             }
           }

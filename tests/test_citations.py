@@ -13,16 +13,21 @@ TURNS = [
 ROLES = {"speaker_0": "therapist", "speaker_1": "client"}
 
 
+# The prepared model answer: one valid item and one bad citation. tools/citation_demo.py prints the
+# outcome of the same check for the video.
+PREPARED_ANSWER = {
+    "findings": [
+        {"topic": "work", "feeling": "happy", "detail": "enjoys training", "client_turn_ids": ["t2"]},
+        # Bad: the evidence is the therapist's question, not the client's words.
+        {"topic": "work", "feeling": "sad", "detail": "", "client_turn_ids": ["t3"]},
+    ],
+    "questions": [],
+    "enough_evidence": True,
+}
+
+
 def test_keeps_valid_item_and_rejects_bad_citation():
-    answer = {
-        "findings": [
-            {"topic": "work", "feeling": "happy", "detail": "enjoys training", "client_turn_ids": ["t2"]},
-            # Bad: the evidence is the therapist's question, not the client's words.
-            {"topic": "work", "feeling": "sad", "detail": "", "client_turn_ids": ["t3"]},
-        ],
-        "questions": [],
-        "enough_evidence": True,
-    }
+    answer = PREPARED_ANSWER
 
     result = check_analysis(answer, TURNS, ROLES)
 
