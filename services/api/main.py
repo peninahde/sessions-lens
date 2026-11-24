@@ -509,13 +509,15 @@ async def finished_result(job: sqlite3.Row, db: sqlite3.Connection) -> dict:
 @router.get("/search")
 async def search(
     request: Request, user: User,
-    q: Annotated[str, Query(min_length=1, max_length=100, description="Part of a topic name")],
+    q: Annotated[str | None, Query(max_length=100, description="Part of a topic name, a feeling or a finding's detail")] = None,
     feeling: Annotated[str | None, Query(description="Only mentions with this feeling")] = None,
 ) -> dict:
-    """Examples of a topic across the caller's own finished sessions, newest session first."""
-    q = q.strip()
-    if not q:
-        raise HTTPException(status_code=422, detail="q is blank")
+    """Examples of a topic across the caller's own finished sessions, newest session first.
+
+    Give `q`, `feeling` or both. With `feeling` alone, every mention of that feeling is listed."""
+    q = (q or "").strip()
+    if not q and feeling is None:
+        raise HTTPException(status_code=422, detail="give q, feeling or both")
     if feeling is not None and feeling not in FEELINGS:
         raise HTTPException(status_code=422, detail=f"unknown feeling; use one of: {', '.join(FEELINGS)}")
     jobs = request.app.state.db.execute(

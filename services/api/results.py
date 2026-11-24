@@ -83,29 +83,50 @@ def build_result(
     }
 
 
-def search_topics(query: str, results: list[dict], feeling: str | None = None) -> list[dict]:
+def search_topics(query: str | None, results: list[dict], feeling: str | None = None) -> list[dict]:
     """Find a topic across sessions. `results` holds one entry per session: the build_result
-    output plus job_id and title. The query matches inside a topic name, ignoring case.
+    output plus job_id and title. The query is matched, ignoring case, against
+
+    - the topic name (all of that topic's mentions are kept),
+    - otherwise each mention's feeling and its detail sentence (only the matching mentions are kept),
+
+    because the model names the same subject differently in different sessions ("oversleeping" in one,
+    "socializing with friends" in another), while both details may say "guilty".
+    No query at all is allowed together with `feeling`: every mention with that feeling.
 
     With `feeling`, only mentions with that feeling are kept; a topic with none left is dropped.
-    Sessions keep the order they came in, so each hit says which session it came from.
+    Each hit says where it matched (`matched_in`: topic, feeling or detail). Topic matches come first;
+    within each group the sessions keep the order they came in.
     """
-    needle = query.strip().lower()
+    needle = (query or "").strip().lower()
     wanted = feeling.strip().lower() if feeling else None
     hits = []
     for result in results:
         for topic in result["topics"]:
-            if needle not in topic["topic"]:
-                continue
-            mentions = [m for m in topic["mentions"] if wanted is None or m["feeling"] == wanted]
+            by_topic = bool(needle) and needle in topic["topic"]
+            mentions, kinds = [], set()
+            for mention in topic["mentions"]:
+                if wanted is not None and mention["feeling"] != wanted:
+                    continue
+                if not needle or by_topic:
+                    mentions.append(mention)             # no query: the feeling filter alone decides
+                elif needle in mention["feeling"]:
+                    mentions.append(mention)
+                    kinds.add("feeling")
+                elif needle in mention.get("detail", "").lower():
+                    mentions.append(mention)
+                    kinds.add("detail")
             if mentions:
+                matched_in = "topic" if by_topic else "feeling" if not needle or "feeling" in kinds else "detail"
                 hits.append({
                     "job_id": result["job_id"],
                     "title": result["title"],
                     "topic": topic["topic"],
+                    "matched_in": matched_in,
                     "feelings": sorted({m["feeling"] for m in mentions}),
                     "mentions": mentions,
                 })
+    hits.sort(key=lambda hit: {"topic": 0, "feeling": 1, "detail": 2}[hit["matched_in"]])
     return hits
 
 

@@ -89,3 +89,42 @@ def test_findings_and_questions_get_stable_ids_and_carry_the_reviewers_mark():
 
     from services.api.results import item_ids
     assert item_ids(analysis) == {"f0", "f1", "q0"}
+
+
+def test_search_also_finds_a_subject_by_feeling_or_detail_when_the_topic_names_differ():
+    """The model names the same subject differently in each session; both details say 'guilty'."""
+    from services.api.results import search_topics
+
+    def mention(feeling, detail):
+        return {"id": "f0", "mark": None, "feeling": feeling, "detail": detail, "evidence": [{"quote": "..."}]}
+
+    sessions = [
+        {"job_id": "j1", "title": "One", "topics": [
+            {"topic": "oversleeping", "feelings": ["guilty"], "mentions": [mention("guilty", "Feels guilty after going back to sleep.")]},
+            {"topic": "waking up", "feelings": ["sad"], "mentions": [mention("sad", "Sees no point in getting up.")]},
+        ]},
+        {"job_id": "j2", "title": "Two", "topics": [
+            {"topic": "socializing with friends", "feelings": ["guilty"], "mentions": [mention("guilty", "Does not want to bring friends down.")]},
+            {"topic": "family", "feelings": ["sad"], "mentions": [mention("sad", "Her parents were going through a hard time. Guilt about it.")]},
+        ]},
+    ]
+
+    # "guilt" is in no topic name, but it is in details and feelings of both sessions.
+    hits = search_topics("guilt", sessions)
+    assert [(h["title"], h["topic"], h["matched_in"]) for h in hits] == [
+        ("One", "oversleeping", "feeling"), ("Two", "socializing with friends", "feeling"),
+        ("Two", "family", "detail"),
+    ]
+    assert [h["topic"] for h in search_topics("guilty", sessions)] == ["oversleeping", "socializing with friends"]
+
+    # A topic-name match still wins, keeps all its mentions and comes first.
+    hits = search_topics("family", sessions)
+    assert [(h["topic"], h["matched_in"]) for h in hits] == [("family", "topic")]
+
+    # No query with a feeling lists every mention of that feeling, across both sessions.
+    hits = search_topics(None, sessions, feeling="sad")
+    assert [(h["title"], h["topic"], h["matched_in"]) for h in hits] == [("One", "waking up", "feeling"), ("Two", "family", "feeling")]
+
+    # The feeling filter still narrows a query.
+    assert [h["topic"] for h in search_topics("guilt", sessions, feeling="sad")] == ["family"]
+    assert search_topics("holiday", sessions) == []

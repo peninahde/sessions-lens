@@ -197,9 +197,9 @@ The reviewer records their own judgement next to the model's: `PUT /jobs/{id}/ma
 
 ## Topic search
 
-`GET /search?q=work[&feeling=sad]` finds examples of a topic across the caller's own finished sessions.
+`GET /search?q=work[&feeling=sad]` (or `?feeling=sad` alone) finds examples of a topic across the caller's own finished sessions.
 
-- It scans on request: the API loads each of the caller's finished sessions (`analysis.json` plus the transcript from S3), builds the same result as `/jobs/{id}/result`, and filters topics whose name contains the query (case-insensitive). No index, so nothing can go stale when an analysis is re-run.
+- It scans on request: the API loads each of the caller's finished sessions (`analysis.json` plus the transcript from S3), builds the same result as `/jobs/{id}/result`, and matches the query (case-insensitive) against the topic name, and otherwise against each mention's feeling and detail sentence. The model names the same subject differently in different sessions ("oversleeping" in one, "socializing with friends" in another, both guilty), so matching topic names alone would find nothing across them. Each hit has `matched_in` (topic, feeling or detail); topic matches come first. `feeling` alone, with no `q`, lists every mention of that feeling. No index, so nothing can go stale when an analysis is re-run.
 - Each hit carries the session title and job ID, the topic, its feelings and the mentions with quote, times, YouTube link and stored-clip link. The optional `feeling` keeps only mentions with that feeling.
 - The query starts from `WHERE owner = caller`, so another user's sessions are never read. One unreadable session is skipped and counted in `sessions_skipped` instead of failing the search.
 - Trade-off: cost grows with the number of sessions (S3 reads per search). If a library got large, the next step would be a topics table filled when analysis finishes.

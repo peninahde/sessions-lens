@@ -265,7 +265,7 @@
           }
         },
         {
-          "name": "Search a topic across sessions",
+          "name": "Search a shared topic across sessions (guilt)",
           "request": {
             "method": "GET",
             "header": [
@@ -275,7 +275,7 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/search?q=sleep",
+              "raw": "{{base_url}}/search?q=guilt",
               "host": [
                 "{{base_url}}"
               ],
@@ -285,14 +285,14 @@
               "query": [
                 {
                   "key": "q",
-                  "value": "sleep"
+                  "value": "guilt"
                 }
               ]
             }
           }
         },
         {
-          "name": "Search a topic filtered by feeling",
+          "name": "Search by feeling only (sad)",
           "request": {
             "method": "GET",
             "header": [
@@ -302,7 +302,7 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/search?q=friends&feeling=guilty",
+              "raw": "{{base_url}}/search?feeling=sad",
               "host": [
                 "{{base_url}}"
               ],
@@ -311,12 +311,8 @@
               ],
               "query": [
                 {
-                  "key": "q",
-                  "value": "friends"
-                },
-                {
                   "key": "feeling",
-                  "value": "guilty"
+                  "value": "sad"
                 }
               ]
             }
@@ -536,7 +532,7 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/search?q=sleep",
+              "raw": "{{base_url}}/search?q=guilt",
               "host": [
                 "{{base_url}}"
               ],
@@ -546,7 +542,7 @@
               "query": [
                 {
                   "key": "q",
-                  "value": "sleep"
+                  "value": "guilt"
                 }
               ]
             }
