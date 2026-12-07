@@ -49,6 +49,18 @@ def transcript(s3):
     return s3
 
 
+@pytest.fixture
+def deepgram_ok(http):
+    http.response = FakeResponse(body=DEEPGRAM)
+    return http
+
+
+@pytest.fixture
+def model_ok(http):
+    http.response = model_reply(json.dumps(ANSWER))
+    return http
+
+
 def transcribe():
     return asyncio.run(transcription.transcribe(TRANSCRIBE_JOB))
 
@@ -63,8 +75,7 @@ def cache_entries(s3, kind: str) -> list[str]:
 
 # --- transcription -------------------------------------------------------------------------
 
-def test_a_transcription_miss_calls_deepgram_once_and_stores_turns_and_cache(audio, http):
-    http.response = FakeResponse(body=DEEPGRAM)
+def test_a_transcription_miss_calls_deepgram_once_and_stores_turns_and_cache(audio, http, deepgram_ok):
 
     files, status = transcribe()
 
@@ -75,8 +86,7 @@ def test_a_transcription_miss_calls_deepgram_once_and_stores_turns_and_cache(aud
     assert len(cache_entries(audio, "transcripts")) == 1
 
 
-def test_the_same_audio_again_is_a_cache_hit_with_no_deepgram_call(audio, http):
-    http.response = FakeResponse(body=DEEPGRAM)
+def test_the_same_audio_again_is_a_cache_hit_with_no_deepgram_call(audio, http, deepgram_ok):
     transcribe()
     del audio.objects["jobs/j1/transcript.json"]
 
@@ -100,10 +110,9 @@ def test_a_failed_transcription_raises_and_stores_nothing(audio, http, response,
 
 
 @pytest.mark.parametrize("entry", [b"{}", b"[]", b'{"deepgram": {}}', b'{"turns": "x", "deepgram": {}}'])
-def test_a_damaged_transcript_cache_entry_is_redone_and_replaced(audio, http, entry):
+def test_a_damaged_transcript_cache_entry_is_redone_and_replaced(audio, http, deepgram_ok, entry):
     key = cache.cache_key(hashlib.sha256(b"fictional audio bytes").hexdigest(), transcription.DEEPGRAM_OPTIONS)
     audio.objects[f"cache/transcripts/{key}.json"] = entry
-    http.response = FakeResponse(body=DEEPGRAM)
 
     assert transcribe()[1] == "miss"
     assert json.loads(audio.objects[f"cache/transcripts/{key}.json"])["turns"] == TURNS
@@ -111,8 +120,7 @@ def test_a_damaged_transcript_cache_entry_is_redone_and_replaced(audio, http, en
 
 # --- analysis ------------------------------------------------------------------------------
 
-def test_an_analysis_miss_asks_the_model_once_and_drops_the_bad_citation(transcript, http):
-    http.response = model_reply(json.dumps(ANSWER))
+def test_an_analysis_miss_asks_the_model_once_and_drops_the_bad_citation(transcript, http, model_ok):
 
     files, status = analyse()
 
@@ -124,8 +132,7 @@ def test_an_analysis_miss_asks_the_model_once_and_drops_the_bad_citation(transcr
     assert stored["model"] == "some/free-model"  # the model that actually answered
 
 
-def test_the_model_sees_role_labelled_exchanges_and_must_answer_in_the_schema(transcript, http):
-    http.response = model_reply(json.dumps(ANSWER))
+def test_the_model_sees_role_labelled_exchanges_and_must_answer_in_the_schema(transcript, http, model_ok):
 
     analyse()
 
@@ -137,8 +144,7 @@ def test_the_model_sees_role_labelled_exchanges_and_must_answer_in_the_schema(tr
     assert body["temperature"] == 0
 
 
-def test_the_same_transcript_and_roles_is_a_hit_but_new_roles_ask_again(transcript, http):
-    http.response = model_reply(json.dumps(ANSWER))
+def test_the_same_transcript_and_roles_is_a_hit_but_new_roles_ask_again(transcript, http, model_ok):
     analyse()
 
     assert analyse()[1] == "hit"
@@ -170,10 +176,9 @@ def test_a_failed_model_call_raises_and_stores_nothing(transcript, http, respons
     b"{}", b"[]", b'{"findings": []}',
     b'{"findings": [], "questions": [], "rejected": [], "model": "m"}',  # no enough_evidence: the API reads it
 ])
-def test_a_damaged_analysis_cache_entry_is_redone_and_replaced(transcript, http, entry):
+def test_a_damaged_analysis_cache_entry_is_redone_and_replaced(transcript, http, model_ok, entry):
     key = cache.cache_key(TURNS, ROLES, analysis.PROMPT, analysis.MODEL, analysis.ANSWER_SCHEMA)
     transcript.objects[f"cache/analyses/{key}.json"] = entry
-    http.response = model_reply(json.dumps(ANSWER))
 
     assert analyse()[1] == "miss"
     assert len(http.posts) == 1
