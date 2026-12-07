@@ -1,6 +1,7 @@
 """Stand-ins for outside services: S3 and the HTTP APIs (Deepgram, OpenRouter)."""
 
 import io
+from pathlib import Path
 
 from botocore.exceptions import ClientError
 
@@ -18,6 +19,12 @@ class FakeS3:
         if Key not in self.objects:
             raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
         return {"Body": io.BytesIO(self.objects[Key])}
+
+    def download_file(self, Bucket, Key, Filename):
+        Path(Filename).write_bytes(self.get_object(Bucket, Key)["Body"].read())
+
+    def upload_file(self, Filename, Bucket, Key, ExtraArgs=None):
+        self.objects[Key] = Path(Filename).read_bytes()
 
 
 class FakeResponse:
