@@ -211,5 +211,7 @@ The reviewer records their own judgement next to the model's: `PUT /jobs/{id}/ma
 - A crash counts too: if a worker container dies mid-job, RabbitMQ redelivers, and that delivery is counted. A message that always kills its worker cannot loop forever.
 - After 3 deliveries RabbitMQ moves the message to `dead.letters` (dead-letter exchange `""`, routing key `dead.letters`). The Session API consumes that queue and marks the job `failed` ("gave up at media after 3 attempts") if the job isn't already finished. Only the API writes SQLite.
 - The delivery limit counts *re*deliveries, so it is set to 2 to allow 3 attempts in total.
+- If RabbitMQ does not take a message the API sends, the job is never left looking queued. A failed upload hand-off puts the job back to `upload, waiting` (upload again to retry, 503). A failed analysis hand-off puts it back to `roles, waiting` with the reason (confirm the roles again to retry, 503); a transcript submitted with roles is still created, at that stage, with the reason in its result.
+- A cache entry that is valid JSON but not the shape the worker needs counts as a miss and is overwritten. A paid API reply that is not JSON fails the attempt with a clear reason.
 - Retries are immediate (no backoff) and every error is retried, including ones that can never succeed. Replaying a dead job is not built; the message can be inspected in the RabbitMQ admin page.
 - Changing a queue's type or arguments is not allowed on an existing queue: delete the queue (`rabbitmqctl delete_queue`) with its users stopped, then start the stack.

@@ -92,13 +92,31 @@ async def save_transcript(job_id: str, turns: list[dict]) -> str:
     return key
 
 
+class QueueError(Exception):
+    """RabbitMQ did not take the message, so nothing was queued. The message is for the user."""
+
+
+ANALYSIS_NOT_QUEUED = "could not queue the analysis (message broker unavailable); confirm the roles again to retry"
+
+
 async def queue_analysis(request: Request, job_id: str, transcript_key: str, roles: dict) -> None:
     """Hand the job to the analysis worker. The durable queue keeps it until a worker takes it,
-    even if no analysis worker is running right now."""
+    even if no analysis worker is running right now.
+
+    If RabbitMQ does not take the message, the job goes back to waiting for roles (so confirming
+    them again retries) and QueueError is raised: it never shows "analysis waiting" with nothing queued.
+    """
     queued_at = now()
-    await rabbit.publish(request.app.state.channel, rabbit.ANALYZE_QUEUE, {
-        "job_id": job_id, "transcript_key": transcript_key, "roles": roles, "queued_at": queued_at,
-    })
+    try:
+        await rabbit.publish(request.app.state.channel, rabbit.ANALYZE_QUEUE, {
+            "job_id": job_id, "transcript_key": transcript_key, "roles": roles, "queued_at": queued_at,
+        })
+    except Exception as error:
+        request.app.state.db.execute(
+            "UPDATE jobs SET stage = 'roles', status = 'waiting', reason = ?, updated_at = ? WHERE id = ?",
+            (ANALYSIS_NOT_QUEUED, now(), job_id),
+        )
+        raise QueueError(ANALYSIS_NOT_QUEUED) from error
     request.app.state.db.execute(
         "UPDATE jobs SET analysis_queued_at = ? WHERE id = ?", (queued_at, job_id)
     )
@@ -368,7 +386,10 @@ async def submit_transcript(
          json.dumps(session.roles) if session.roles else None, timestamp, timestamp),
     )
     if session.roles:
-        await queue_analysis(request, job_id, transcript_key, session.roles)
+        try:
+            await queue_analysis(request, job_id, transcript_key, session.roles)
+        except QueueError as error:
+            return {"job_id": job_id, "turns": len(turns), "stage": "roles", "status": "waiting", "reason": str(error)}
     return {"job_id": job_id, "turns": len(turns), "stage": stage, "status": "waiting"}
 
 
@@ -404,7 +425,7 @@ async def confirm_roles(roles: dict[str, Role], request: Request, job: Job) -> d
 
     # Claim the change in one statement, so two confirmations cannot both queue analysis.
     claimed = db.execute(
-        "UPDATE jobs SET stage = 'analysis', status = 'waiting', roles = ?, updated_at = ? "
+        "UPDATE jobs SET stage = 'analysis', status = 'waiting', reason = NULL, roles = ?, updated_at = ? "
         "WHERE id = ? AND stage = 'roles' AND status = 'waiting'",
         (json.dumps(roles), now(), job_id),
     ).rowcount
@@ -412,7 +433,10 @@ async def confirm_roles(roles: dict[str, Role], request: Request, job: Job) -> d
         raise HTTPException(status_code=409, detail="roles were already confirmed")
     # A new request, long after the transcript: a new trace linked to the job's first one.
     with tracing.linked_span("roles.confirm", job["trace_parent"], job_id, **HTTP_POST_ROLES):
-        await queue_analysis(request, job_id, job["transcript_key"], roles)
+        try:
+            await queue_analysis(request, job_id, job["transcript_key"], roles)
+        except QueueError as error:
+            raise HTTPException(status_code=503, detail=str(error))
     return {"job_id": job_id, "stage": "analysis", "status": "waiting"}
 
 
@@ -455,13 +479,24 @@ async def upload_media(file: UploadFile, request: Request, job: Job) -> dict:
             "WHERE id = ?",
             (key, now(), job_id),
         )
-        await rabbit.publish(request.app.state.channel, rabbit.MEDIA_QUEUE, {
-            "job_id": job_id,
-            "original_key": key,
-            "source": job["source"],
-            "start_seconds": job["start_seconds"],
-            "duration_seconds": job["duration_seconds"],
-        })
+        try:
+            await rabbit.publish(request.app.state.channel, rabbit.MEDIA_QUEUE, {
+                "job_id": job_id,
+                "original_key": key,
+                "source": job["source"],
+                "start_seconds": job["start_seconds"],
+                "duration_seconds": job["duration_seconds"],
+            })
+        except Exception:
+            # Nothing was queued: put the job back so uploading again retries (the file is overwritten).
+            db.execute(
+                "UPDATE jobs SET stage = 'upload', status = 'waiting', original_key = NULL, updated_at = ? "
+                "WHERE id = ?",
+                (now(), job_id),
+            )
+            raise HTTPException(
+                status_code=503, detail="could not queue the media step (message broker unavailable); upload again"
+            )
         return {"job_id": job_id, "stage": "media", "status": "waiting"}
 
 
