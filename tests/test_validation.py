@@ -35,3 +35,31 @@ def test_a_blank_title_is_rejected_and_padding_is_trimmed():
     with pytest.raises(ValidationError, match="blank"):
         make(title="   ")
     assert make(title="  Depression 1  ").title == "Depression 1"
+
+
+@pytest.mark.parametrize("field,value", [
+    ("start_seconds", True),     # a boolean is not a number of seconds
+    ("start_seconds", "5"),      # numbers as text are not read as numbers
+    ("duration_seconds", None),
+    ("start_seconds", -1),
+    ("duration_seconds", 0),
+    ("duration_seconds", 3601),
+    ("duration_seconds", float("inf")),
+    ("start_seconds", float("nan")),
+])
+def test_times_must_be_real_numbers_in_range(field, value):
+    with pytest.raises(ValidationError, match=field):
+        SessionIn(title="Session", youtube_url="https://youtu.be/abc", **{**BASE, field: value})
+
+
+@pytest.mark.parametrize("turn", [
+    {"speaker": "A", "start": True, "end": 2, "text": "x"},
+    {"speaker": "A", "start": 0, "end": "2", "text": "x"},
+    {"speaker": "A", "start": 0, "end": float("nan"), "text": "x"},
+    {"speaker": "", "start": 0, "end": 2, "text": "x"},
+    {"speaker": "A", "start": 0, "end": 2},
+])
+def test_a_malformed_turn_is_rejected(turn):
+    with pytest.raises(ValidationError, match="turns.0"):
+        SessionIn(title="Session", youtube_url="https://youtu.be/abc", start_seconds=0, duration_seconds=60,
+                  source="transcript", turns=[turn])

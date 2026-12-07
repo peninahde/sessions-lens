@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Literal
 
+from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, Security, UploadFile
 from fastapi.responses import JSONResponse
 from fastapi.security import APIKeyHeader
@@ -76,11 +77,18 @@ def now() -> str:
 Role = Literal["client", "therapist"]
 
 
+UNREADABLE = "a stored file of this session could not be read; try again later"
+
+
 async def read_json(key: str):
-    body = await asyncio.to_thread(
-        lambda: storage.client().get_object(Bucket=storage.BUCKET, Key=key)["Body"].read()
-    )
-    return json.loads(body)
+    """A stored JSON file. If S3 cannot give it or it is not valid JSON, the request fails with 502."""
+    try:
+        body = await asyncio.to_thread(
+            lambda: storage.client().get_object(Bucket=storage.BUCKET, Key=key)["Body"].read()
+        )
+        return json.loads(body)
+    except (BotoCoreError, ClientError, ValueError) as error:  # ValueError covers bad JSON and bad UTF-8
+        raise HTTPException(status_code=502, detail=UNREADABLE) from error
 
 
 async def save_transcript(job_id: str, turns: list[dict]) -> str:
@@ -249,8 +257,9 @@ router = APIRouter(dependencies=[Depends(current_user)])
 
 class TurnIn(BaseModel):
     speaker: str = Field(min_length=1, max_length=50)
-    start: float = Field(ge=0, description="Seconds from the start of the excerpt")
-    end: float = Field(gt=0)
+    # strict: a number only, so true or "5" is rejected instead of read as 1 or 5.
+    start: float = Field(ge=0, strict=True, description="Seconds from the start of the excerpt")
+    end: float = Field(gt=0, strict=True)
     text: str = Field(max_length=10_000)
 
 
@@ -260,8 +269,8 @@ YOUTUBE_HOSTS = {"www.youtube.com", "youtube.com", "m.youtube.com", "youtu.be"}
 class SessionIn(BaseModel):
     title: str = Field(min_length=1, max_length=200)
     youtube_url: HttpUrl
-    start_seconds: float = Field(ge=0, description="Excerpt start in the YouTube video")
-    duration_seconds: float = Field(gt=0, le=3600)
+    start_seconds: float = Field(ge=0, strict=True, description="Excerpt start in the YouTube video")
+    duration_seconds: float = Field(gt=0, le=3600, strict=True)
     source: Literal["full_video", "clip", "transcript"]
     # Only for source "transcript": the turns, and optionally the roles of their speakers.
     turns: list[TurnIn] | None = Field(default=None, max_length=5000)
@@ -446,6 +455,8 @@ async def upload_media(file: UploadFile, request: Request, job: Job) -> dict:
     job_id = job["id"]
     if not (file.content_type or "").startswith(("video/", "audio/")):
         raise HTTPException(status_code=415, detail="attach a video or audio file")
+    if file.size == 0:
+        raise HTTPException(status_code=422, detail="the file is empty")
     if file.size is not None and file.size > MAX_UPLOAD_BYTES:
         raise HTTPException(status_code=413, detail="file is larger than 1 GiB")
 
@@ -533,12 +544,12 @@ async def finished_result(job: sqlite3.Row, db: sqlite3.Connection) -> dict:
     analysis, turns = await asyncio.gather(read_json(job["analysis_key"]), read_json(job["transcript_key"]))
     # Only sessions with media have a stored clip to play from.
     clip_link_path = None if job["source"] == "transcript" else f"/jobs/{job['id']}/clip-link"
-    return {
-        "job_id": job["id"],
-        "title": job["title"],
-        **build_result(analysis, turns, json.loads(job["roles"]), job["youtube_url"],
-                       job["start_seconds"], clip_link_path, marks_of(db, job["id"])),
-    }
+    try:
+        result = build_result(analysis, turns, json.loads(job["roles"]), job["youtube_url"],
+                              job["start_seconds"], clip_link_path, marks_of(db, job["id"]))
+    except (KeyError, IndexError, TypeError, AttributeError, ValueError) as error:  # a stored file of the wrong shape
+        raise HTTPException(status_code=502, detail=UNREADABLE) from error
+    return {"job_id": job["id"], "title": job["title"], **result}
 
 
 @router.get("/search")
