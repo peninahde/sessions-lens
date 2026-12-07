@@ -55,4 +55,4 @@ Requests need an `X-API-Key` header. The local defaults (set `API_USERS` in `.en
 
 Each user sees only their own sessions; another user's job gets `403`.
 `GET /jobs/<job_id>/clip-link?at=53` returns a time-limited link to the stored clip (owner only).
-Run `uv run pytest` for the tests; the access tests also need the stack running (`docker compose up -d`).
+Run `uv run pytest` for the tests. They run offline in about two seconds: the API starts with a temporary database, and S3, RabbitMQ, FFmpeg, Deepgram and OpenRouter are faked, so no stack or API key is needed.

@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from services.transcription.outputs import serialize
 from services.transcription.turns import build_turns
 
@@ -24,14 +26,17 @@ def encoded_the_old_way(deepgram, turns):
     )
 
 
-def test_serialize_gives_exactly_the_bytes_the_three_separate_dumps_gave():
-    turns = build_turns(DEEPGRAM)
+@pytest.fixture
+def turns():
+    return build_turns(DEEPGRAM)
+
+
+def test_serialize_gives_exactly_the_bytes_the_three_separate_dumps_gave(turns):
     out = serialize(DEEPGRAM, turns)
     assert (out.deepgram, out.transcript, out.cache_entry) == encoded_the_old_way(DEEPGRAM, turns)
 
 
-def test_the_cache_entry_is_valid_json_with_both_parts():
-    turns = build_turns(DEEPGRAM)
+def test_the_cache_entry_is_valid_json_with_both_parts(turns):
     entry = json.loads(serialize(DEEPGRAM, turns).cache_entry)
     assert entry == {"deepgram": DEEPGRAM, "turns": turns}
     assert len(turns) == 2  # the two consecutive speaker_1 utterances were merged

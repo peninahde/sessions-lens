@@ -59,20 +59,24 @@ def test_the_roles_request_is_a_new_trace_linked_to_the_first_one(spans):
     assert roles.attributes["job.id"] == "job-1"
 
 
-def test_missing_or_empty_trace_context_just_starts_a_trace(spans):
-    for carrier in (None, {}, {"traceparent": None}):
-        with tracing.stage_span("media.process", carrier, "job-1"):
-            pass
+@pytest.mark.parametrize("carrier", [None, {}, {"traceparent": None}, {"traceparent": "not-a-traceparent"}])
+def test_missing_or_broken_trace_context_just_starts_a_trace(spans, carrier):
+    with tracing.stage_span("media.process", carrier, "job-1"):
+        pass
+    [span] = spans.get_finished_spans()
+    assert span.parent is None
+
+
+def test_a_roles_request_with_no_first_trace_starts_one_without_links(spans):
     with tracing.linked_span("roles.confirm", None, "job-1"):
         pass
-    assert all(span.parent is None for span in spans.get_finished_spans())
-    assert all(not span.links for span in spans.get_finished_spans())
+    [span] = spans.get_finished_spans()
+    assert span.parent is None and not span.links
 
 
 def test_a_failure_is_recorded_by_class_only_never_by_message(spans):
-    with pytest.raises(RuntimeError):
-        with tracing.stage_span("media.process", None, "job-1"):
-            raise RuntimeError("Deepgram said: private transcript text")
+    with pytest.raises(RuntimeError), tracing.stage_span("media.process", None, "job-1"):
+        raise RuntimeError("Deepgram said: private transcript text")
     [span] = spans.get_finished_spans()
     assert span.status.status_code.name == "ERROR"
     assert span.status.description == "RuntimeError"

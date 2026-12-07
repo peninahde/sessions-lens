@@ -1,4 +1,4 @@
-from services.api.results import build_result, youtube_at
+from services.api.results import build_result, item_ids, search_topics, youtube_at
 
 TURNS = [
     {"id": "t1", "speaker": "A", "start": 10.0, "end": 14.0, "text": "I feel sad when I close the shop alone."},
@@ -6,6 +6,13 @@ TURNS = [
     {"id": "t3", "speaker": "A", "start": 2.0, "end": 6.0, "text": "I love training someone new."},
 ]
 ROLES = {"A": "client", "B": "therapist"}
+SAD_AT_WORK = {"topic": "work", "feeling": "sad", "detail": "x", "client_turn_ids": ["t1"]}
+HAPPY_AT_WORK = {"topic": "work", "feeling": "happy", "detail": "y", "client_turn_ids": ["t3"]}
+
+
+def analysis(*findings, questions=()):
+    """A checked analysis as the worker stores it."""
+    return {"findings": list(findings), "questions": list(questions), "rejected": [], "enough_evidence": True}
 
 
 def test_youtube_link_adds_excerpt_start():
@@ -13,15 +20,9 @@ def test_youtube_link_adds_excerpt_start():
 
 
 def test_groups_mentions_by_topic_in_time_order_with_quotes_from_transcript():
-    analysis = {
-        "findings": [
-            {"topic": "Work", "feeling": "sad", "detail": "x", "client_turn_ids": ["t1"]},
-            {"topic": "work ", "feeling": "happy", "detail": "y", "client_turn_ids": ["t3"]},
-        ],
-        "questions": [], "rejected": [], "enough_evidence": True,
-    }
+    stored = analysis({**SAD_AT_WORK, "topic": "Work"}, {**HAPPY_AT_WORK, "topic": "work "})
 
-    result = build_result(analysis, TURNS, ROLES, "https://youtu.be/abc", start_seconds=120)
+    result = build_result(stored, TURNS, ROLES, "https://youtu.be/abc", start_seconds=120)
 
     [work] = result["topics"]
     assert work["feelings"] == ["happy", "sad"]
@@ -34,21 +35,16 @@ def test_groups_mentions_by_topic_in_time_order_with_quotes_from_transcript():
 
 
 def test_media_sessions_point_each_quote_at_a_stored_clip_link():
-    analysis = {
-        "findings": [{"topic": "work", "feeling": "happy", "detail": "y", "client_turn_ids": ["t3"]}],
-        "questions": [], "rejected": [], "enough_evidence": True,
-    }
-    with_clip = build_result(analysis, TURNS, ROLES, "https://youtu.be/abc", 120, "/jobs/j1/clip-link")
+    stored = analysis(HAPPY_AT_WORK)
+    with_clip = build_result(stored, TURNS, ROLES, "https://youtu.be/abc", 120, "/jobs/j1/clip-link")
     assert with_clip["topics"][0]["mentions"][0]["evidence"][0]["stored_clip_link"] == "/jobs/j1/clip-link?at=2.0"
 
     # Transcript-only sessions have no stored clip, so no such key appears.
-    without_clip = build_result(analysis, TURNS, ROLES, "https://youtu.be/abc", 120)
+    without_clip = build_result(stored, TURNS, ROLES, "https://youtu.be/abc", 120)
     assert "stored_clip_link" not in without_clip["topics"][0]["mentions"][0]["evidence"][0]
 
 
 def test_search_finds_a_topic_across_sessions_with_titles_and_filters_by_feeling():
-    from services.api.results import search_topics
-
     def session(job_id, title, topic, feeling):
         mention = {"feeling": feeling, "detail": "", "evidence": [{"quote": "..."}]}
         return {"job_id": job_id, "title": title, "topics": [
@@ -66,35 +62,25 @@ def test_search_finds_a_topic_across_sessions_with_titles_and_filters_by_feeling
 
 
 def test_findings_and_questions_get_stable_ids_and_carry_the_reviewers_mark():
-    analysis = {
-        "findings": [
-            {"topic": "work", "feeling": "sad", "detail": "x", "client_turn_ids": ["t1"]},
-            {"topic": "work", "feeling": "happy", "detail": "y", "client_turn_ids": ["t3"]},
-        ],
-        "questions": [{"question": "What changed?", "reason": "r", "client_turn_ids": ["t1"]}],
-        "rejected": [], "enough_evidence": True,
-    }
+    stored = analysis(SAD_AT_WORK, HAPPY_AT_WORK,
+                      questions=[{"question": "What changed?", "reason": "r", "client_turn_ids": ["t1"]}])
     mark = {"verdict": "disagree", "note": "more anxious than sad", "updated_at": "now"}
-    result = build_result(analysis, TURNS, ROLES, "https://youtu.be/abc", 0, marks={"f0": mark})
+    result = build_result(stored, TURNS, ROLES, "https://youtu.be/abc", 0, marks={"f0": mark})
 
     [work] = result["topics"]
     by_id = {m["id"]: m for m in work["mentions"]}
     assert set(by_id) == {"f0", "f1"}          # ids follow the analysis order, not the time order
     assert by_id["f0"]["mark"] == mark and by_id["f1"]["mark"] is None
     quote = {"verdict": "unsure", "note": "", "updated_at": "now"}
-    marked_quote = build_result(analysis, TURNS, ROLES, "https://youtu.be/abc", 0, marks={"t1": quote})
+    marked_quote = build_result(stored, TURNS, ROLES, "https://youtu.be/abc", 0, marks={"t1": quote})
     cited = {e["turn_id"]: e for m in marked_quote["topics"][0]["mentions"] for e in m["evidence"]}
     assert cited["t1"]["mark"] == quote and cited["t3"]["mark"] is None
     assert result["questions"][0]["id"] == "q0" and result["questions"][0]["mark"] is None
-
-    from services.api.results import item_ids
-    assert item_ids(analysis) == {"f0", "f1", "q0"}
+    assert item_ids(stored) == {"f0", "f1", "q0"}
 
 
 def test_search_also_finds_a_subject_by_feeling_or_detail_when_the_topic_names_differ():
     """The model names the same subject differently in each session; both details say 'guilty'."""
-    from services.api.results import search_topics
-
     def mention(feeling, detail):
         return {"id": "f0", "mark": None, "feeling": feeling, "detail": detail, "evidence": [{"quote": "..."}]}
 

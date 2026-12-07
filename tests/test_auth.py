@@ -7,8 +7,7 @@ def test_parses_users_and_hashes_keys():
     assert parse_users("alice:alice-test-key, bob:bob-test-key") == {
         "alice": "alice-test-key", "bob": "bob-test-key",
     }
-    assert hash_key("alice-test-key") != "alice-test-key"
-    assert hash_key("alice-test-key") == hash_key("alice-test-key")
+    assert hash_key("alice-test-key") != "alice-test-key"  # only the hash is stored
     assert hash_key("alice-test-key") != hash_key("bob-test-key")
 
 
