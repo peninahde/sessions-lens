@@ -1,22 +1,15 @@
-"""Who may see what. The first test runs offline; the rest run against the running stack
-(`docker compose up -d`) and are skipped if the API is not reachable.
-
-They only use fictional text and make no Deepgram or OpenRouter calls: transcript sessions are
-submitted without roles (so they wait for roles) and clip sessions get no file.
+"""Who may see what, through the real Session API. It runs offline: the app starts with a
+temporary database, a fake S3 and a fake RabbitMQ (the `api` fixture), so no Docker stack,
+Deepgram or OpenRouter is needed. Fictional text only.
 """
 
-import os
+import json
 
-import httpx
 import pytest
 
 from services.api.main import app
-
-API = os.environ.get("API_URL", "http://127.0.0.1:8000")
-KEYS = {
-    "alice": os.environ.get("ALICE_KEY", "alice-local-test-key"),
-    "bob": os.environ.get("BOB_KEY", "bob-local-test-key"),
-}
+from tests.conftest import KEYS
+from tests.fakes import FakeMessage
 
 # Every route that works on one job. A new job route must be added here, or the first test fails.
 JOB_ROUTES = [
@@ -42,24 +35,26 @@ def test_every_job_route_is_covered_by_the_access_table():
     assert in_app == set(JOB_ROUTES)
 
 
-def call(method: str, path: str, key: str | None = None, **kwargs) -> httpx.Response:
-    headers = {"X-API-Key": key} if key else {}
-    if "/roles" in path:
-        kwargs["json"] = {"A": "therapist", "B": "client"}
-    if "/marks/" in path and method == "PUT":
-        kwargs["json"] = {"verdict": "agree"}
-    if path.endswith("/media"):
-        kwargs["files"] = {"file": ("clip.mp4", b"not a real video", "video/mp4")}
-    return httpx.request(method, API + path, headers=headers, timeout=15, **kwargs)
+@pytest.fixture
+def call(api):
+    client, _ = api
+
+    def send(method: str, path: str, key: str | None = None, **kwargs):
+        headers = {"X-API-Key": key} if key else {}
+        if "/roles" in path:
+            kwargs["json"] = {"A": "therapist", "B": "client"}
+        if "/marks/" in path and method == "PUT":
+            kwargs["json"] = {"verdict": "agree"}
+        if path.endswith("/media"):
+            kwargs["files"] = {"file": ("clip.mp4", b"not a real video", "video/mp4")}
+        return client.request(method, path, headers=headers, **kwargs)
+
+    return send
 
 
-@pytest.fixture(scope="module")
-def sessions():
+@pytest.fixture
+def sessions(call):
     """Two sessions owned by alice: a transcript (waits for roles) and a clip (no file attached)."""
-    try:
-        httpx.get(API + "/health", timeout=3).raise_for_status()
-    except httpx.HTTPError:
-        pytest.skip("the stack is not running")
     turns = [
         {"speaker": "A", "start": 0, "end": 3, "text": "Fictional therapist line."},
         {"speaker": "B", "start": 3, "end": 8, "text": "Fictional client line."},
@@ -74,12 +69,12 @@ def sessions():
     return {"transcript": transcript["job_id"], "clip": clip["job_id"]}
 
 
-def test_health_needs_no_key(sessions):
-    assert httpx.get(API + "/health", timeout=3).status_code == 200
+def test_health_needs_no_key(api):
+    assert api[0].get("/health").status_code == 200
 
 
 @pytest.mark.parametrize("key", [None, "not-a-real-key"])
-def test_missing_or_wrong_key_is_401_everywhere(sessions, key):
+def test_missing_or_wrong_key_is_401_everywhere(call, sessions, key):
     assert call("GET", "/sessions", key).status_code == 401
     assert call("POST", "/sessions", key, json={"sessions": []}).status_code == 401
     for method, path in JOB_ROUTES:
@@ -88,37 +83,37 @@ def test_missing_or_wrong_key_is_401_everywhere(sessions, key):
 
 @pytest.mark.parametrize("which", ["transcript", "clip"])
 @pytest.mark.parametrize(("method", "path"), JOB_ROUTES)
-def test_another_user_is_denied_on_every_job_route(sessions, which, method, path):
+def test_another_user_is_denied_on_every_job_route(call, sessions, which, method, path):
     response = call(method, path.format(id=sessions[which], item_id='f0'), KEYS["bob"])
     assert response.status_code == 403, (method, path, response.text)
     assert "another user" in response.json()["detail"]
 
 
-def test_owner_is_not_denied_and_unknown_jobs_are_404(sessions):
+def test_owner_is_not_denied_and_unknown_jobs_are_404(call, sessions):
     assert call("GET", f"/jobs/{sessions['transcript']}", KEYS["alice"]).status_code == 200
     assert call("GET", "/jobs/no-such-job", KEYS["alice"]).status_code == 404
 
 
-def test_each_user_sees_only_their_own_sessions(sessions):
+def test_each_user_sees_only_their_own_sessions(call, sessions):
     alice = {s["job_id"] for s in call("GET", "/sessions", KEYS["alice"]).json()["sessions"]}
     bob = {s["job_id"] for s in call("GET", "/sessions", KEYS["bob"]).json()["sessions"]}
     assert set(sessions.values()) <= alice
     assert alice.isdisjoint(bob)
 
 
-def test_a_transcript_session_has_no_stored_clip(sessions):
+def test_a_transcript_session_has_no_stored_clip(call, sessions):
     response = call("GET", f"/jobs/{sessions['transcript']}/clip-link", KEYS["alice"])
     assert response.status_code == 409
     assert "no stored clip" in response.json()["detail"]
 
 
-def test_a_clip_that_is_not_uploaded_yet_has_no_link(sessions):
+def test_a_clip_that_is_not_uploaded_yet_has_no_link(call, sessions):
     response = call("GET", f"/jobs/{sessions['clip']}/clip-link", KEYS["alice"])
     assert response.status_code == 409
     assert "not ready" in response.json()["detail"]
 
 
-def test_search_needs_a_key_and_never_crosses_users(sessions):
+def test_search_needs_a_key_and_never_crosses_users(call, sessions):
     assert call("GET", "/search?q=work", None).status_code == 401
     alice = call("GET", "/search?q=a", KEYS["alice"])
     bob = call("GET", "/search?q=a", KEYS["bob"])
@@ -130,13 +125,13 @@ def test_search_needs_a_key_and_never_crosses_users(sessions):
     assert call("GET", "/search?q=work&feeling=banana", KEYS["alice"]).status_code == 422
 
 
-def test_nothing_can_be_marked_before_the_analysis_is_finished(sessions):
+def test_nothing_can_be_marked_before_the_analysis_is_finished(call, sessions):
     response = call("PUT", f"/jobs/{sessions['transcript']}/marks/f0", KEYS["alice"])
     assert response.status_code == 409
     assert "not finished" in response.json()["detail"]
 
 
-def test_a_quote_can_be_marked_by_turn_id_and_shows_in_the_transcript(sessions):
+def test_a_quote_can_be_marked_by_turn_id_and_shows_in_the_transcript(call, sessions):
     job = sessions["transcript"]
     assert call("PUT", f"/jobs/{job}/marks/t99", KEYS["alice"]).status_code == 404
     assert call("PUT", f"/jobs/{job}/marks/t2", KEYS["alice"]).status_code == 200  # the client turn
@@ -145,14 +140,23 @@ def test_a_quote_can_be_marked_by_turn_id_and_shows_in_the_transcript(sessions):
     assert call("DELETE", f"/jobs/{job}/marks/t2", KEYS["alice"]).status_code == 200
 
 
-def test_a_finished_result_loads_with_ids_and_marks(sessions):
-    """Skipped when alice has no finished session in the stack (finishing one needs a model call)."""
-    listing = call("GET", "/sessions", KEYS["alice"]).json()["sessions"]
-    finished = [s["job_id"] for s in listing if s["status"] == "finished"]
-    if not finished:
-        pytest.skip("no finished session in the stack")
-    response = call("GET", f"/jobs/{finished[0]}/result", KEYS["alice"])
+def test_a_finished_result_loads_with_ids_and_marks(call, sessions, api, s3):
+    """Finish the transcript session the way the workers would: roles, then a finished analysis event."""
+    _, channel = api
+    job = sessions["transcript"]
+    assert call("POST", f"/jobs/{job}/roles", KEYS["alice"]).status_code == 202
+    s3.objects[f"jobs/{job}/analysis.json"] = json.dumps({
+        "findings": [{"topic": "work", "feeling": "happy", "detail": "", "client_turn_ids": ["t2"]}],
+        "questions": [{"question": "What helps?", "reason": "", "client_turn_ids": ["t2"]}],
+        "rejected": [], "enough_evidence": True, "model": "fake/model",
+    }).encode()
+    event = {"job_id": job, "stage": "analysis", "status": "finished", "files": {"analysis": f"jobs/{job}/analysis.json"}}
+    api[0].portal.call(channel.queues["job.events"].consumer, FakeMessage(event))
+
+    response = call("GET", f"/jobs/{job}/result", KEYS["alice"])
+
     assert response.status_code == 200
     result = response.json()
-    assert all("id" in m and "mark" in m for t in result["topics"] for m in t["mentions"])
-    assert all("id" in q and "mark" in q for q in result["questions"])
+    assert [(m["id"], m["mark"]) for t in result["topics"] for m in t["mentions"]] == [("f0", None)]
+    assert [(q["id"], q["mark"]) for q in result["questions"]] == [("q0", None)]
+    assert call("GET", f"/jobs/{job}/result", KEYS["bob"]).status_code == 403

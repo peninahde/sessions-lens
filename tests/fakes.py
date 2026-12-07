@@ -1,6 +1,7 @@
 """Stand-ins for outside services: S3 and the HTTP APIs (Deepgram, OpenRouter)."""
 
 import io
+import json
 from pathlib import Path
 
 from botocore.exceptions import ClientError
@@ -25,6 +26,12 @@ class FakeS3:
 
     def upload_file(self, Filename, Bucket, Key, ExtraArgs=None):
         self.objects[Key] = Path(Filename).read_bytes()
+
+    def upload_fileobj(self, Fileobj, Bucket, Key, ExtraArgs=None):
+        self.objects[Key] = Fileobj.read()
+
+    def generate_presigned_url(self, operation, Params, ExpiresIn):
+        return f"http://127.0.0.1:8333/{Params['Bucket']}/{Params['Key']}?expires={ExpiresIn}"
 
 
 class FakeResponse:
@@ -58,3 +65,66 @@ class FakeHttp:
     async def post(self, url, **kwargs):
         self.posts.append({"url": url, **kwargs})
         return self.response
+
+
+class _Processing:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class FakeMessage:
+    """An incoming RabbitMQ message, for handing to a consumer."""
+
+    def __init__(self, payload: dict, headers: dict | None = None):
+        self.body = json.dumps(payload).encode()
+        self.headers = headers or {}
+
+    def process(self, **kwargs):
+        return _Processing()
+
+
+class FakeQueue:
+    def __init__(self):
+        self.consumer = None
+
+    async def consume(self, callback):
+        self.consumer = callback
+
+
+class FakeExchange:
+    """Records what is published. Set `down` to make publishing fail like a stopped broker."""
+
+    def __init__(self):
+        self.published: list[tuple[str, dict]] = []
+        self.down = False
+
+    async def publish(self, message, routing_key):
+        if self.down:
+            raise ConnectionError("RabbitMQ connection closed")
+        self.published.append((routing_key, json.loads(message.body)))
+
+
+class FakeChannel:
+    def __init__(self):
+        self.queues: dict[str, FakeQueue] = {}
+        self.default_exchange = FakeExchange()
+
+    async def declare_queue(self, name, **kwargs):
+        return self.queues.setdefault(name, FakeQueue())
+
+    async def get_queue(self, name):
+        return self.queues.setdefault(name, FakeQueue())
+
+
+class FakeConnection:
+    def __init__(self):
+        self.fake_channel = FakeChannel()
+
+    async def channel(self):
+        return self.fake_channel
+
+    async def close(self):
+        pass
