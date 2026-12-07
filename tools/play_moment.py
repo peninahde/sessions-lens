@@ -15,6 +15,7 @@ import json
 import os
 import subprocess
 import sys
+import urllib.error
 import urllib.request
 
 API = os.environ.get("API_URL", "http://127.0.0.1:8000")
@@ -72,4 +73,12 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except urllib.error.HTTPError as error:
+        detail = json.loads(error.read() or b"{}").get("detail", error.reason)
+        sys.exit(f"Error: the API answered {error.code}: {detail}")
+    except urllib.error.URLError:
+        sys.exit(f"Error: the API does not answer at {API} (is the stack running?)")
+    except OSError as error:
+        sys.exit(f"Error: {error}")

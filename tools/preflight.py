@@ -38,7 +38,11 @@ def check(ok: bool, good: str, bad: str) -> None:
 
 
 def run(*command: str) -> str:
-    return subprocess.run(command, capture_output=True, text=True, timeout=60).stdout
+    """The command's output, or "" if it cannot run (then every service shows as missing)."""
+    try:
+        return subprocess.run(command, check=False, capture_output=True, text=True, timeout=60).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
 
 
 def main() -> None:
@@ -101,4 +105,8 @@ def finish() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except urllib.error.URLError as error:  # the API stopped answering, or answered with an error
+        check(False, "", f"the API request failed: {getattr(error, 'code', '')} {error.reason}".replace("  ", " "))
+        finish()

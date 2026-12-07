@@ -17,6 +17,8 @@ os.environ.setdefault("S3_ENDPOINT", "http://127.0.0.1:8333")
 os.environ.setdefault("S3_ACCESS_KEY", "sessions")
 os.environ.setdefault("S3_SECRET_KEY", "sessions-local-secret")
 
+from botocore.exceptions import BotoCoreError, ClientError  # noqa: E402
+
 from common import storage  # noqa: E402  (after the defaults above)
 
 KINDS = ("transcripts", "analyses")
@@ -42,4 +44,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (BotoCoreError, ClientError) as error:
+        sys.exit(f"Error: S3 at {os.environ['S3_ENDPOINT']} cannot be used (is the stack running?): {error}")

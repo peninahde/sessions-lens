@@ -17,6 +17,7 @@ import io
 import json
 import pstats
 import statistics
+import sys
 import time
 
 from services.transcription.turns import build_turns
@@ -77,9 +78,18 @@ def main() -> None:
     parser.add_argument("--runs", type=int, default=300, help="runs of the step per measurement")
     parser.add_argument("--only-before", action="store_true", help="skip the after version")
     args = parser.parse_args()
-    with open(args.deepgram_json, "rb") as file:
-        deepgram = json.loads(file.read())
-    utterances = len(deepgram["results"]["utterances"])
+    if args.runs < 1:
+        parser.error("--runs must be at least 1")
+    try:
+        with open(args.deepgram_json, "rb") as file:
+            deepgram = json.loads(file.read())
+        utterances = len(deepgram["results"]["utterances"])
+    except OSError as error:  # missing, unreadable, or a folder
+        sys.exit(f"Error: cannot read {args.deepgram_json}: {error.strerror or error}")
+    except ValueError:  # not JSON, or not UTF-8
+        sys.exit(f"Error: {args.deepgram_json} is not a JSON file")
+    except (KeyError, TypeError):
+        sys.exit(f"Error: {args.deepgram_json} is not a saved Deepgram response (no results.utterances)")
     print(f"input: {args.deepgram_json}, {utterances} utterances, {args.runs} runs per measurement\n")
 
     versions = [("BEFORE", before)] + ([] if args.only_before else [("AFTER", after)])
