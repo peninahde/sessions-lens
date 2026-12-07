@@ -79,7 +79,7 @@ async def main() -> None:
             job_id = job["job_id"]
             with tracing.stage_span(
                 "media.process", message.headers, job_id, queue=rabbit.MEDIA_QUEUE, attempt=rabbit.attempt(message),
-            ) as span:
+            ):
                 print(f"job {job_id}: media stage started", flush=True)
                 await report(job_id, STAGE, "running")
                 try:
