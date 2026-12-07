@@ -1,10 +1,9 @@
-import io
 import json
 
 import pytest
-from botocore.exceptions import ClientError
 
 from common import cache
+from tests.fakes import FakeS3
 
 TURNS = [{"id": "t1", "speaker": "A", "start": 0, "end": 2, "text": "Fictional line."}]
 ROLES = {"A": "client", "B": "therapist"}
@@ -29,31 +28,14 @@ def test_anything_that_shapes_the_answer_changes_the_key(change):
     assert key(**change) != key()
 
 
-class FakeS3:
-    """Just enough of the S3 client for lookup() and store()."""
-
-    def __init__(self):
-        self.objects = {}
-
-    def put_object(self, Bucket, Key, Body, ContentType):
-        self.objects[Key] = Body
-
-    def get_object(self, Bucket, Key):
-        if Key not in self.objects:
-            raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
-        return {"Body": io.BytesIO(self.objects[Key])}
-
-
-def test_store_then_lookup_round_trips_and_a_miss_is_none():
-    s3 = FakeS3()
+def test_store_then_lookup_round_trips_and_a_miss_is_none(s3):
     assert cache.lookup(s3, "analyses", "abc") is None
     cache.store(s3, "analyses", "abc", {"findings": []})
     assert cache.lookup(s3, "analyses", "abc") == {"findings": []}
     assert cache.lookup(s3, "transcripts", "abc") is None  # kinds do not mix
 
 
-def test_a_damaged_entry_counts_as_a_miss():
-    s3 = FakeS3()
+def test_a_damaged_entry_counts_as_a_miss(s3):
     s3.objects["cache/analyses/abc.json"] = b"{not json"
     assert cache.lookup(s3, "analyses", "abc") is None
 

@@ -33,6 +33,9 @@ async def transcribe(job: dict) -> tuple[dict, str]:
     # Same audio and same Deepgram settings: the answer is the same, so do not pay again.
     key = cache.cache_key(hashlib.sha256(audio).hexdigest(), DEEPGRAM_OPTIONS)
     cached = await asyncio.to_thread(cache.lookup, s3, "transcripts", key)
+    if not (isinstance(cached, dict) and isinstance(cached.get("deepgram"), dict)
+            and isinstance(cached.get("turns"), list) and cached["turns"]):
+        cached = None  # missing or damaged: redo the step and overwrite the entry
     status = "hit" if cached else "miss"
 
     if cached:
@@ -49,7 +52,10 @@ async def transcribe(job: dict) -> tuple[dict, str]:
         if response.status_code != 200:
             # Deepgram's error body explains the problem and does not echo the key.
             raise RuntimeError(f"Deepgram returned {response.status_code}: {response.text[:300]}")
-        deepgram = response.json()
+        try:
+            deepgram = response.json()
+        except ValueError as error:
+            raise RuntimeError("Deepgram returned a reply that is not JSON") from error
 
         turns = build_turns(deepgram)
         if not turns:

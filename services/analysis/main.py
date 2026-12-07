@@ -72,7 +72,10 @@ async def ask_model(exchanges: str) -> tuple[dict, str]:
         )
     if response.status_code != 200:
         raise RuntimeError(f"OpenRouter returned {response.status_code}: {response.text[:300]}")
-    body = response.json()
+    try:
+        body = response.json()
+    except ValueError as error:
+        raise RuntimeError("OpenRouter returned a reply that is not JSON") from error
     try:
         answer = json.loads(body["choices"][0]["message"]["content"])
     except (KeyError, IndexError, TypeError, json.JSONDecodeError):
@@ -81,6 +84,16 @@ async def ask_model(exchanges: str) -> tuple[dict, str]:
         raise RuntimeError("the model did not return the expected JSON answer")
     # With a router such as openrouter/free, this is the model that actually answered.
     return answer, body.get("model", MODEL)
+
+
+def _complete(entry) -> bool:
+    """A cached analysis with everything the worker and the API read from it."""
+    return (
+        isinstance(entry, dict)
+        and all(isinstance(entry.get(name), list) for name in ("findings", "questions", "rejected"))
+        and isinstance(entry.get("enough_evidence"), bool)
+        and isinstance(entry.get("model"), str)
+    )
 
 
 async def analyse(job: dict) -> tuple[dict, str]:
@@ -97,6 +110,8 @@ async def analyse(job: dict) -> tuple[dict, str]:
     # the answer format and it is a miss (the transcript is reused anyway); nothing else is.
     key = cache.cache_key(turns, job["roles"], PROMPT, MODEL, ANSWER_SCHEMA)
     result = await asyncio.to_thread(cache.lookup, s3, "analyses", key)
+    if not _complete(result):
+        result = None  # missing or damaged: ask the model again and overwrite the entry
     status = "hit" if result else "miss"
 
     if result is None:
