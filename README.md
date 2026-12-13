@@ -1,58 +1,31 @@
 # sessions-lens
 
-## Session excerpts
+A backend that helps a therapist review session recordings. It finds where the client talks about a topic with a feeling and backs each finding with their own words. It does not diagnose. I built it for an exercise in my Advanced Systems Development Using AI course.
 
-The three therapy session excerpts used for testing and the demo. The two depression
-sessions share a topic, so their findings can be compared.
+[Watch the demo](https://drive.google.com/file/d/1R9xlT72DRGUNZzPh5yhrkBka5X-mQwFH/view)
 
-| Excerpt | YouTube URL | Start | Duration | Local file (in `samples/`, not in git) |
-|---|---|---|---|---|
-| Depression 1 | https://www.youtube.com/watch?v=8aDFvvjC6XM | 11:44 (704 s) | 5:39 (339 s) | `therapy_depression_11.44_17.23.mp4` |
-| Depression 2 | https://www.youtube.com/watch?v=7LD8iC4NqXM | 1:28 (88 s) | 4:30 (270 s) | `therapy_depression_2_1.28-5.58.mp4` |
-| Social anxiety | https://www.youtube.com/watch?v=4wT-sJ6gQ8o | 0:00 (0 s) | 3:37 (217 s) | `therapy_anxiety_00.00-3.37mp4.mp4` |
+## What it does
 
-The full videos (`therapy_depression.mp4`, `therapy_depression_2.mp4`, `therapy_anxiety.mp4`)
-are also in `samples/`, to test extracting an excerpt from a full video.
+- Transcribes an excerpt from a video, or accepts a ready transcript
+- Lists topics and feelings, with quotes and links to the moment they were said
+- Suggests questions for the next session
+- Searches across a user's past sessions
 
-## Submitting sessions
+## How it works
 
-`POST /sessions` always takes a list. Two media excerpts from the same video are two items.
+A FastAPI service takes requests and passes the slow work through RabbitMQ to three workers: FFmpeg cuts the audio, Deepgram transcribes it, and a model on OpenRouter analyzes it once the user confirms who is the client. The model only returns turn IDs. The code checks them and builds every quote from the stored transcript. Files live in S3 storage (SeaweedFS), job state in SQLite, and OpenTelemetry traces can be sent to New Relic. See [docs/architecture.md](docs/architecture.md).
 
-```json
-{"sessions": [
-  {"title": "Depression 1", "youtube_url": "https://www.youtube.com/watch?v=8aDFvvjC6XM",
-   "start_seconds": 704, "duration_seconds": 339, "source": "full_video"},
-  {"title": "Social anxiety", "youtube_url": "https://www.youtube.com/watch?v=4wT-sJ6gQ8o",
-   "start_seconds": 0, "duration_seconds": 217, "source": "clip"}
-]}
-```
+## Run it
 
-Each media item's response says what to attach. Upload a local file to it:
+You need Docker, plus API keys for Deepgram and OpenRouter.
 
 ```bash
-curl -X PUT http://127.0.0.1:8000/jobs/<job_id>/media -F "file=@samples/therapy_anxiety_00.00-3.37mp4.mp4;type=video/mp4"
+cp .env.example .env   # add DEEPGRAM_API_KEY and OPENROUTER_API_KEY
+docker compose up --build
 ```
 
-A transcript-only session uses `"source": "transcript"` with `turns` (`speaker`, `start`, `end`, `text`,
-seconds from the excerpt start) and optional `roles` (`{"A": "client", "B": "therapist"}`).
+The API runs at `http://127.0.0.1:8000`. [docs/usage.md](docs/usage.md) shows how to submit a session and run the tests.
 
-## Requestly collection
+## What I learned
 
-`docs/requestly/` holds the requests in demo order. In Requestly: API Client, Import, choose both files
-(`sessions-lens.postman_collection.json` and `sessions-lens.postman_environment.json`), then select the
-"sessions-lens local" environment. It sets `base_url`, `alice_key`, `bob_key` and `job_id`; change `job_id`
-to a job from your own library (`GET /sessions`). The media upload needs the excerpt file picked from
-`samples/` in its file field.
-
-## Test users
-
-Requests need an `X-API-Key` header. The local defaults (set `API_USERS` in `.env` to change them):
-
-| User | `X-API-Key` |
-|---|---|
-| alice | `alice-local-test-key` |
-| bob | `bob-local-test-key` |
-
-Each user sees only their own sessions; another user's job gets `403`.
-`GET /jobs/<job_id>/clip-link?at=53` returns a time-limited link to the stored clip (owner only).
-Run `uv run pytest` for the tests. They run offline in about two seconds: the API starts with a temporary database, and S3, RabbitMQ, FFmpeg, Deepgram and OpenRouter are faked, so no stack or API key is needed.
+How to design a system around slow jobs. A FastAPI service takes requests and hands the heavy work to separate workers through RabbitMQ, so one stage can fail or go offline without losing the job. It also taught me to treat model output as something to verify, and to trace a job across services.
